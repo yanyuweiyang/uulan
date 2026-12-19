@@ -119,8 +119,8 @@ impl AdaptiveController {
         let ceiling_fps = negotiated_fps.max(10);
         let ceiling_kbps = negotiated_kbps.max(2_000);
         let is_4k = width as u64 * height as u64 > 2560 * 1600;
-        let floor_kbps = if is_4k && wan_mode {
-            ceiling_kbps.min(3_000)
+        let floor_kbps = if wan_mode {
+            ceiling_kbps.min(2_000)
         } else if is_4k && ceiling_kbps >= 8_000 {
             8_000
         } else {
@@ -139,12 +139,12 @@ impl AdaptiveController {
         ladder.sort_unstable();
         ladder.dedup();
 
-        // Start at the top rung. If this machine's encoder can't keep up at this resolution, the
-        // encode-bound rule drops straight to the rate it managed within a few seconds.
+        // Start at the top rung requested by settings. On WAN, start bitrate conservatively at
+        // 10 Mbps so relays or constrained uplinks don't immediately stall; clean links still probe upward.
         let rung = ladder.len() - 1;
         let fps = ladder[rung];
         // WAN starts conservatively and probes up to the negotiated ceiling.
-        let net_cap_kbps = if wan_mode { ceiling_kbps.min(12_000) } else { ceiling_kbps };
+        let net_cap_kbps = if wan_mode { ceiling_kbps.min(10_000) } else { ceiling_kbps };
         let kbps = coupled(fps, ceiling_fps, net_cap_kbps, ceiling_kbps, floor_kbps);
         AdaptiveController {
             ladder,
@@ -268,7 +268,7 @@ impl AdaptiveController {
         let queue_us = m.rtt_min_us.saturating_sub(base);
         let delay_bad =
             m.client_fresh && m.rtt_min_us > 0 && base > 0 && if self.wan_mode {
-                queue_us > (base / 2).max(15_000)
+                queue_us > (base * 3 / 4).max(30_000)
             } else {
                 queue_us > base.max(10_000) || m.rtt_min_us > 25_000
             };
@@ -548,18 +548,21 @@ mod tests {
 
     #[test]
     fn wan_baseline_and_queue_growth() {
+        let high_fps = AdaptiveController::new(2560, 1440, 144, 144, 100_000, 0, true);
+        assert_eq!((high_fps.fps(), high_fps.kbps()), (144, 10_000));
+
         let mut c = AdaptiveController::new(3840, 2160, 60, 60, 100_000, 0, true);
-        assert_eq!((c.floor_kbps, c.kbps(), c.ceiling_kbps), (3_000, 12_000, 100_000));
+        assert_eq!((c.floor_kbps, c.kbps(), c.ceiling_kbps), (2_000, 10_000, 100_000));
         let mut m = busy(60);
         m.rtt_min_us = 60_000;
         m.rtt_p95_us = 60_000;
         for t in 5..8 {
             c.tick(&m, t * 1_000_000);
             assert!(!c.last_net_bad());
-            assert!(c.kbps() >= 12_000);
+            assert!(c.kbps() >= 10_000);
         }
-        m.rtt_min_us = 105_000;
-        m.rtt_p95_us = 105_000;
+        m.rtt_min_us = 120_000;
+        m.rtt_p95_us = 120_000;
         c.tick(&m, 8_000_000);
         c.tick(&m, 9_000_000);
         assert!(c.last_net_bad());

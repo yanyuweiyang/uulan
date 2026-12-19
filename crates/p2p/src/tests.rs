@@ -142,3 +142,44 @@ fn one_identity_cannot_evade_backoff_with_new_streams() {
     }
     assert_eq!(f.attempts.load(Ordering::SeqCst), 5);
 }
+#[test]
+fn reconnect_after_closing_old_udp_keeps_forwarding() {
+    let f = Fixture::new();
+    let mut control1 = f.stream();
+    write_msg(&mut control1, T_HELLO, &[42]).unwrap();
+    assert_eq!(read_msg(&mut control1).unwrap().0, T_CURSOR_SET);
+    let (ty, body) = read_msg(&mut control1).unwrap();
+    assert_eq!((ty, body[0]), (T_HELLO_ACK, 0));
+    let proxy = local(u16::from_le_bytes(body[5..7].try_into().unwrap()));
+
+    let receiver1 = Udp::bind(local(0)).unwrap();
+    receiver1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let payload1 = packet(U_HELLO);
+    receiver1.send_to(&payload1, proxy).unwrap();
+    let mut buf = [0; 128];
+    let (n, _) = receiver1.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], payload1);
+
+    // Close the first local UDP socket while sending another packet through the tunnel so
+    // Windows emits WSAECONNRESET (ICMP Port Unreachable) on the tunnel's loopback socket.
+    drop(receiver1);
+    let trigger = Udp::bind(local(0)).unwrap();
+    let _ = trigger.send_to(&packet(U_MOUSE_MOVE), proxy);
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = trigger.send_to(&packet(U_MOUSE_MOVE), proxy);
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Reconnect a second session on the same tunnel and verify UDP forwarding is still alive.
+    let mut control2 = f.stream();
+    write_msg(&mut control2, T_HELLO, &[42]).unwrap();
+    assert_eq!(read_msg(&mut control2).unwrap().0, T_CURSOR_SET);
+    let (ty, body) = read_msg(&mut control2).unwrap();
+    assert_eq!((ty, body[0]), (T_HELLO_ACK, 0));
+    let proxy2 = local(u16::from_le_bytes(body[5..7].try_into().unwrap()));
+    let receiver2 = Udp::bind(local(0)).unwrap();
+    receiver2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let payload2 = packet(U_HELLO);
+    receiver2.send_to(&payload2, proxy2).unwrap();
+    let (n, _) = receiver2.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], payload2);
+}

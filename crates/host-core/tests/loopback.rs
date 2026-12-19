@@ -369,7 +369,7 @@ fn wan_session_starts_at_wan_rates_and_reassembles_video() {
     let server = Server::start(host, opts).unwrap();
     let p = Params { wan: true, audio: true, ..params("") };
     let client = net::connect("127.0.0.1", server.port(), &p).unwrap();
-    assert_eq!(client.info.bitrate_kbps, 12_000);
+    assert_eq!(client.info.bitrate_kbps, 10_000);
     assert_eq!(server.udp.pace_mbps(), 25);
     client.signal_video_ready();
     let frame = client.frames.recv_timeout(Duration::from_secs(5)).unwrap();

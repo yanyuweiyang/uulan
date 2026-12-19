@@ -1874,13 +1874,38 @@ impl Ui {
         } else {
             format!("{} fps", s.rendered)
         };
-        *self.stats_short.borrow_mut() = format!(
-            "{}×{} {}  ·  {}  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
-            sw, sh, codec, fps_tag, s.latency_avg_ms, mbps
-        );
+        *self.stats_short.borrow_mut() = if let Some(tunnel) = &self.tunnel {
+            use uulan_core::target::ConnPath;
+            let path = match tunnel.path() {
+                Some(ConnPath::Direct(_)) => "P2P 直连",
+                Some(ConnPath::Relay(_)) => "中继 Relay",
+                None => "P2P",
+            };
+            format!(
+                "{}×{} {}  ·  {}  ·  {} (RTT {:.0} ms)  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
+                sw, sh, codec, fps_tag, path, s.rtt_ms, s.latency_avg_ms, mbps
+            )
+        } else {
+            format!(
+                "{}×{} {}  ·  {}  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
+                sw, sh, codec, fps_tag, s.latency_avg_ms, mbps
+            )
+        };
     }
 
     fn host_name(&self) -> String {
+        let base = match self.conn.borrow().as_ref() {
+            Some(c) if !c.info.host_name.is_empty() => c.info.host_name.clone(),
+            _ => {
+                let addr = self.req.borrow().addr.clone();
+                if let Some(id) = addr.strip_prefix("p2p:") {
+                    let short: String = id.chars().take(10).collect();
+                    format!("p2p:{short}")
+                } else {
+                    addr
+                }
+            }
+        };
         if let Some(tunnel) = &self.tunnel {
             use uulan_core::target::ConnPath;
             let path = match tunnel.path() {
@@ -1888,12 +1913,9 @@ impl Ui {
                 Some(ConnPath::Relay(_)) => "中继 Relay",
                 None => "P2P",
             };
-            return format!("{} · {path}", self.req.borrow().addr);
+            return format!("{base} · {path}");
         }
-        match self.conn.borrow().as_ref() {
-            Some(c) => c.info.host_name.clone(),
-            None => self.req.borrow().addr.clone(),
-        }
+        base
     }
 
     /// Taskbar / Alt-Tab text; the stats live in the title bar we draw.

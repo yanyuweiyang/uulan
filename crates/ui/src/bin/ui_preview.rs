@@ -174,40 +174,6 @@ fn main() {
     }
     cx.update(|cx| state.update(cx, |s, _| s.log_export = uulan_ui::LogExport::Idle));
 
-    // 检查更新 found a newer version: the banner on top of 设备, the dot on 关于 and its row.
-    let found = uulan_core::update::Update {
-        version: "0.5.0".into(),
-        nightly: false,
-        url: "https://github.com/jizizr/uulan/releases/tag/v0.5.0".into(),
-        date: "2026-12-20".into(),
-        notes: vec!["光标画进视频：Windows 被控端也能把鼠标指针画进画面".into(), "没有显卡的电脑也能被控（软件编码）".into()],
-        assets: Vec::new(),
-    };
-    for (appearance, mode) in [(Appearance::Dark, "dark"), (Appearance::Light, "light")] {
-        cx.update(|cx| uulan_ui::theme_apply(appearance, cx));
-        for (page, name) in [(Page::Devices, "devices"), (Page::About, "about")] {
-            cx.update(|cx| {
-                state.update(cx, |s, cx| {
-                    s.cfg.ui.appearance = appearance;
-                    s.page = page;
-                    s.update = uulan_ui::UpdateState {
-                        found: Some(found.clone()),
-                        checked_at: Some(std::time::Instant::now()),
-                        ..Default::default()
-                    };
-                    cx.notify();
-                })
-            });
-            cx.run_until_parked();
-            cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
-            let img = cx.capture_screenshot(handle).expect("offscreen rendering");
-            let path = format!("{out}/ui-{name}-update-{mode}.png");
-            img.save(&path).expect("save png");
-            println!("{path}");
-        }
-    }
-    cx.update(|cx| state.update(cx, |s, _| s.update = uulan_ui::UpdateState::default()));
-
     // A Windows host without the system service: the warning on 本机, in the sidebar and the
     // status bar.
     WINDOWS_NO_SERVICE.store(true, std::sync::atomic::Ordering::Relaxed);

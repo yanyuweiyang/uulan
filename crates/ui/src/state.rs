@@ -1,12 +1,10 @@
 //! Application state shared by the main window and the tray: settings, discovered devices,
 //! the running viewer session and this computer's host.
 
-use crate::update::InstallStage;
 use uulan_core::target::{P2pStatus, Target};
 use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
-use uulan_core::update::Update;
 use uulan_core::config::{new_password, unix_now, Config, SavedHost};
 use uulan_core::discovery::{self, Found};
 use uulan_core::proto::DEFAULT_PORT;
@@ -36,10 +34,6 @@ pub enum Msg {
     /// Connect (Windows: `uulan <host>` started while the app was already running).
     Connect(SessionRequest),
     LogsExported(Result<std::path::PathBuf, String>),
-    /// A check for a newer version finished (update.rs).
-    UpdateChecked(Result<Option<Update>, String>),
-    /// In-app installer progress or result (update.rs).
-    UpdateInstall(InstallStage),
     WakeTick { addr: String, port: u16, elapsed: u8 },
     WakeOnline { addr: String, port: u16, connect: Option<SessionRequest> },
     WakeTimeout { addr: String, port: u16, name: String },
@@ -53,22 +47,6 @@ pub struct WakeTask {
     pub name: String,
     pub elapsed_secs: u8,
     pub cancel: Arc<AtomicBool>,
-}
-
-/// 检查更新：后台定时查（update::spawn），也能在「关于」里手动查。
-#[derive(Clone, Default)]
-pub struct UpdateState {
-    pub checking: bool,
-    /// A newer version, from the latest successful check (a failed check keeps it).
-    pub found: Option<Update>,
-    /// Why the latest check failed (shown in 关于 only: background failures stay quiet).
-    pub error: Option<String>,
-    /// When the latest check finished.
-    pub checked_at: Option<std::time::Instant>,
-    /// 「稍后」: the banner stays closed for this version until the app restarts.
-    pub dismissed: Option<String>,
-    /// 应用内下载、校验、启动安装器的当前阶段。
-    pub install: InstallStage,
 }
 
 /// 关于 → 导出日志.
@@ -89,8 +67,6 @@ pub enum TrayCmd {
     ToggleHost,
     CopyHostInfo,
     Disconnect,
-    /// Opens the newer version's release page on GitHub.
-    OpenUpdate,
     Quit,
 }
 
@@ -181,7 +157,6 @@ pub struct AppState {
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
     pub log_export: LogExport,
-    pub update: UpdateState,
     /// 开机启动 as the system has it (None: not offered), being changed, and why that failed.
     pub autostart: Option<bool>,
     pub autostart_busy: bool,
@@ -283,7 +258,6 @@ impl AppState {
         let cfg = Config::load();
         let scanner = Scanner::spawn(DEFAULT_PORT, tx.clone());
         *scanner.saved.lock().unwrap() = cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
-        crate::update::spawn(crate::view::app_version(), tx.clone());
         let autostart = platform.host.as_ref().and_then(|h| h.autostart());
         AppState {
             platform,
@@ -303,7 +277,6 @@ impl AppState {
             host_error: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
-            update: UpdateState::default(),
             autostart,
             autostart_busy: false,
             autostart_error: None,
@@ -336,7 +309,6 @@ impl AppState {
             host_error: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
-            update: UpdateState::default(),
             autostart: None,
             autostart_busy: false,
             autostart_error: None,
@@ -397,25 +369,6 @@ impl AppState {
             Msg::Tray(c) => self.tray(c, cx),
             Msg::Connect(req) if self.running.is_none() => self.start_session(req, true, cx),
             Msg::Connect(req) => self.set_message(true, format!("已经有一个会话在进行，没有连接 {}", req.addr)),
-            Msg::UpdateChecked(r) => {
-                let u = &mut self.update;
-                u.checking = false;
-                u.checked_at = Some(std::time::Instant::now());
-                match r {
-                    Ok(found) => {
-                        let changed = found.as_ref().map(|x| &x.version) != u.found.as_ref().map(|x| &x.version);
-                        u.found = found;
-                        u.error = None;
-                        if changed && !u.install.is_busy() {
-                            u.install = InstallStage::Idle;
-                        }
-                    }
-                    Err(e) => u.error = Some(e),
-                }
-            }
-            Msg::UpdateInstall(stage) => {
-                self.update.install = stage;
-            }
             Msg::LogsExported(r) => {
                 self.log_export = match r {
                     Ok(path) => {
@@ -490,96 +443,8 @@ impl AppState {
                     }
                 }
             }
-            TrayCmd::OpenUpdate => {
-                if self.update.found.as_ref().is_some_and(crate::update::can_auto_install) {
-                    self.page = Page::About;
-                    self.install_update(cx);
-                    let state = cx.entity();
-                    cx.defer(move |cx| crate::view::open_main_window(&state, cx));
-                } else {
-                    self.open_update(cx);
-                }
-            }
             TrayCmd::Quit => self.quit(cx),
         }
-    }
-
-    /// The newer version to offer: not one the user chose to skip.
-    pub fn update_offer(&self) -> Option<&Update> {
-        self.update.found.as_ref().filter(|u| u.version != self.cfg.ui.skipped_update)
-    }
-
-    /// The newer version for the banner on top of the window: offered and not closed (「稍后」).
-    pub fn update_banner(&self) -> Option<&Update> {
-        self.update_offer().filter(|u| self.update.dismissed.as_deref() != Some(u.version.as_str()))
-    }
-
-    /// 关于 → 检查更新.
-    pub fn check_updates(&mut self) {
-        if self.update.checking {
-            return;
-        }
-        self.update.checking = true;
-        let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new().name("update-check-now".into()).spawn(move || {
-            let _ = tx.unbounded_send(Msg::UpdateChecked(crate::update::check_now(&crate::view::app_version())));
-        });
-        if let Err(e) = spawned {
-            self.update.checking = false;
-            self.update.error = Some(e.to_string());
-        }
-    }
-
-    pub fn open_update(&self, cx: &mut Context<Self>) {
-        if let Some(u) = &self.update.found {
-            cx.open_url(&u.url);
-        }
-    }
-
-    /// 应用内一键下载、SHA-256 校验并启动安装程序；若发布页无直链则回退到打开 GitHub 发布页。
-    pub fn install_update(&mut self, cx: &mut Context<Self>) {
-        if self.update.install.is_busy() {
-            return;
-        }
-        let Some(u) = self.update.found.clone() else {
-            return;
-        };
-        if !crate::update::can_auto_install(&u) {
-            self.open_update(cx);
-            return;
-        }
-        self.update.install = InstallStage::Downloading;
-        let tx = self.tx.clone();
-        let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
-            let tx_stage = tx.clone();
-            let res = crate::update::download_and_launch(&u, |stage| {
-                let _ = tx_stage.unbounded_send(Msg::UpdateInstall(stage));
-            });
-            let final_stage = match res {
-                Ok(msg) => InstallStage::Launched(msg),
-                Err(e) => InstallStage::Error(e),
-            };
-            let _ = tx.unbounded_send(Msg::UpdateInstall(final_stage));
-        });
-        if let Err(e) = spawned {
-            self.update.install = InstallStage::Error(format!("无法启动更新线程：{e}"));
-        }
-        cx.notify();
-    }
-
-    /// 「跳过这个版本」: no banner or tray item for it again (关于 still shows it).
-    pub fn skip_update(&mut self, cx: &mut Context<Self>) {
-        if let Some(u) = &self.update.found {
-            self.cfg.ui.skipped_update = u.version.clone();
-            self.cfg.save();
-            cx.notify();
-        }
-    }
-
-    /// 「稍后」: closes the banner until the app starts again.
-    pub fn dismiss_update(&mut self, cx: &mut Context<Self>) {
-        self.update.dismissed = self.update.found.as_ref().map(|u| u.version.clone());
-        cx.notify();
     }
 
     pub fn quit(&mut self, cx: &mut Context<Self>) {

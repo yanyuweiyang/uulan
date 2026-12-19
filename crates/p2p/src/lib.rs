@@ -1,11 +1,11 @@
 //! Synchronous handles for the desktop client's authenticated QUIC bridges.
 use anyhow::{ensure, Context, Result};
 use iroh::{
-    endpoint::{presets, Connection, RecvStream, SendStream},
+    endpoint::{presets, BindOpts, Connection, QuicTransportConfig, RecvStream, SendStream},
     Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 use tokio::{
@@ -57,8 +57,44 @@ impl Drop for Worker {
         }
     }
 }
-async fn bind(secret: Option<SecretKey>, urls: &[String]) -> Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
+fn physical_lan_ipv4_if_tun_active() -> Option<Ipv4Addr> {
+    let physical: Vec<(Ipv4Addr, u8)> = uulan_core::discovery::local_links()
+        .into_iter()
+        .filter(|(ip, kind)| {
+            let o = ip.octets();
+            matches!(*kind, 1 | 2)
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && !(o[0] == 198 && (o[1] & 0xfe) == 18)
+        })
+        .collect();
+    if physical.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        if sock.connect("223.5.5.5:53").is_ok() {
+            if let Ok(SocketAddr::V4(addr)) = sock.local_addr() {
+                if physical.iter().any(|(ip, _)| *ip == *addr.ip()) {
+                    return None;
+                }
+            }
+        }
+    }
+    physical
+        .into_iter()
+        .min_by_key(|(ip, kind)| (if *kind == 1 { 0u8 } else { 1u8 }, if ip.is_private() { 0u8 } else { 1u8 }))
+        .map(|(ip, _)| ip)
+}
+
+fn base_builder(secret: Option<SecretKey>, urls: &[String]) -> Result<iroh::endpoint::Builder> {
+    let transport = QuicTransportConfig::builder()
+        .datagram_send_buffer_size(192 * 1024)
+        .datagram_receive_buffer_size(Some(384 * 1024))
+        .initial_rtt(Duration::from_millis(50))
+        .build();
+    let mut builder = Endpoint::builder(presets::N0)
+        .alpns(vec![ALPN.to_vec()])
+        .transport_config(transport);
     if let Some(key) = secret {
         builder = builder.secret_key(key);
     }
@@ -69,7 +105,23 @@ async fn bind(secret: Option<SecretKey>, urls: &[String]) -> Result<Endpoint> {
             .collect::<Result<Vec<_>, _>>()?;
         builder = builder.relay_mode(RelayMode::Custom(RelayMap::from_iter(urls)));
     }
-    Ok(builder.bind().await?)
+    Ok(builder)
+}
+
+async fn bind(secret: Option<SecretKey>, urls: &[String]) -> Result<Endpoint> {
+    if let Some(lan_ip) = physical_lan_ipv4_if_tun_active() {
+        let builder = base_builder(secret.clone(), urls)?
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from((lan_ip, 0)))?
+            .bind_addr_with_opts(
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+                BindOpts::default().set_is_required(false),
+            )?;
+        if let Ok(ep) = builder.bind().await {
+            return Ok(ep);
+        }
+    }
+    Ok(base_builder(secret, urls)?.bind().await?)
 }
 fn path(conn: &Connection) -> Option<ConnPath> {
     let paths = conn.paths();

@@ -130,10 +130,14 @@ async fn serve(
             }
             data=c.read_datagram()=>{
                 let data=data?;
-                if authorized_packet(&data,active.token(c.stable_id())){sock.send(&data).await?;}
+                if authorized_packet(&data,active.token(c.stable_id())){let _=sock.send(&data).await;}
             }
             n=sock.recv(&mut buf)=>{
-                let n=n?;
+                let n=match n {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => return Err(e.into()),
+                };
                 if authorized_packet(&buf[..n],active.token(c.stable_id())){
                     let _=c.send_datagram(Bytes::copy_from_slice(&buf[..n]));
                 }

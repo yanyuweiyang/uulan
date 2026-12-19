@@ -134,7 +134,11 @@ async fn datagrams(
             tokio::select! {
                 changed=changes.changed()=>{changed?;break;}
                 received=udp.recv_from(&mut buf)=>{
-                    let (n,addr)=received?;
+                    let (n,addr)=match received {
+                        Ok(v) => v,
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                        Err(e) => return Err(e.into()),
+                    };
                     let data=&buf[..n];
                     let mut route=route.lock().unwrap();
                     if super::host::authorized_packet(data,route.token){
@@ -149,7 +153,7 @@ async fn datagrams(
                         let route=route.lock().unwrap();
                         if super::host::authorized_packet(&data,route.token){route.addr}else{None}
                     };
-                    if let Some(addr)=addr{udp.send_to(&data,addr).await?;}
+                    if let Some(addr)=addr{let _=udp.send_to(&data,addr).await;}
                 }
             }
         }

@@ -823,7 +823,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         regions: stream,
         viewport: hello.viewport,
         hevc: hello.hevc,
-        chroma_444: hello.hevc && hello.flags & F_CHROMA_444 != 0,
+        chroma_444: !wan_mode && hello.hevc && hello.flags & F_CHROMA_444 != 0,
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {

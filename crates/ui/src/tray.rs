@@ -1,5 +1,5 @@
 //! Tray (Windows) icon: open the window, toggle hosting, copy address and
-//! password, end the current session, quit; and download a newer version when there is one.
+//! password, end the current session, quit.
 
 use crate::state::{AppState, Msg, TrayCmd};
 use gpui_kit::*;
@@ -24,8 +24,6 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     // On top of the menu while the host lacks something that breaks everyday use (Windows: no
     // system service, not run as administrator); opens 本机, which says what to do.
     let warning = MenuItem::new("", true, None);
-    // Right under 打开 uulan while a newer version is offered (AppState::update_offer).
-    let update = MenuItem::new("", true, None);
     let menu = Menu::new();
     let sep1 = PredefinedMenuItem::separator();
     let sep2 = PredefinedMenuItem::separator();
@@ -48,7 +46,6 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     let ids = [
         (show.id().clone(), TrayCmd::ShowWindow),
         (warning.id().clone(), TrayCmd::ShowHost),
-        (update.id().clone(), TrayCmd::OpenUpdate),
         (host.id().clone(), TrayCmd::ToggleHost),
         (copy.id().clone(), TrayCmd::CopyHostInfo),
         (disconnect.id().clone(), TrayCmd::Disconnect),
@@ -71,21 +68,8 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     // Keep the menu in step with the state; the tray lives as long as this observer.
     let mut badge = false;
     let mut warned: Option<&'static str> = None;
-    let mut offered: Option<String> = None;
     cx.observe(state, move |state, cx| {
         let s = state.read(cx);
-        let offer = s.update_offer().map(|u| u.label());
-        if offer != offered {
-            if offered.is_some() {
-                let _ = menu.remove(&update);
-            }
-            if let Some(v) = &offer {
-                update.set_text(format!("更新到 {v}…"));
-                let at = menu.items().iter().position(|i| i.id() == show.id()).map_or(0, |i| i + 1);
-                let _ = menu.insert(&update, at);
-            }
-            offered = offer;
-        }
         let warn = s.host_warning().map(|w| w.short);
         if warn != warned {
             if warned.is_some() {

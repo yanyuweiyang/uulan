@@ -9,7 +9,6 @@ mod state;
 mod theme;
 #[cfg(windows)]
 mod tray;
-mod update;
 mod view;
 
 use gpui_kit::*;
@@ -18,8 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use picture::set_privacy_image_file;
-pub use state::{parse_target, AppState, LogExport, Msg, Page, TrayCmd, UpdateState};
-pub use update::InstallStage;
+pub use state::{parse_target, AppState, LogExport, Msg, Page, TrayCmd};
 
 /// Sends to the app's state from any thread (`Launch::on_ready`).
 pub type MsgSender = futures::channel::mpsc::UnboundedSender<Msg>;
