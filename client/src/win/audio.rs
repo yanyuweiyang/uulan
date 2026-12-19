@@ -27,7 +27,7 @@ unsafe fn default_endpoint_id(en: &IMMDeviceEnumerator) -> Option<String> {
     s
 }
 
-pub fn run(shared: &Shared) {
+pub fn run(shared: &Shared, wan: bool) {
     let _com = super::ComGuard::init();
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -36,7 +36,7 @@ pub fn run(shared: &Shared) {
     let mut backoff_ms = 1000u64;
     while !shared.quit.load(Relaxed) {
         // Returns on errors such as the default device changing or being unplugged.
-        if let Err(e) = play(shared, &mut last_err, &mut backoff_ms) {
+        if let Err(e) = play(shared, if wan { 45 } else { PREBUFFER_MS }, &mut last_err, &mut backoff_ms) {
             let msg = format!("{e:#}");
             let log_now = match &last_err {
                 Some((prev, at)) => prev != &msg || at.elapsed() >= Duration::from_secs(60),
@@ -67,7 +67,7 @@ impl Drop for Event {
     }
 }
 
-fn play(shared: &Shared, last_err: &mut Option<(String, Instant)>, backoff_ms: &mut u64) -> Result<()> {
+fn play(shared: &Shared, prebuffer_ms: u32, last_err: &mut Option<(String, Instant)>, backoff_ms: &mut u64) -> Result<()> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("MMDeviceEnumerator")?;
@@ -122,7 +122,7 @@ fn play(shared: &Shared, last_err: &mut Option<(String, Instant)>, backoff_ms: &
                 let queue = shared.audio.lock().unwrap().clone();
                 match queue {
                     Some(q) if q.format() == Some((RATE, CHANNELS)) => {
-                        q.pop(out, PREBUFFER_MS);
+                        q.pop(out, prebuffer_ms);
                     }
                     _ => out.fill(0),
                 }

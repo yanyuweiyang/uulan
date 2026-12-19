@@ -41,6 +41,8 @@ impl Host for WinHost {
             | CAP_FILE_MGMT
             | CAP_HOST_HUD
             | CAP_FEC
+            | CAP_WAN_MODE
+            | CAP_OPUS_AUDIO
     }
 
     fn primary_mac(&self) -> Option<[u8; 6]> {

@@ -7,7 +7,9 @@ use crate::telemetry_log::TelemetryLog;
 use crate::udp::Udp;
 use crate::{log, reason};
 use anyhow::{Context, Result};
-use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use uulan_core::proto::*;
@@ -55,11 +57,45 @@ pub struct Status {
 
 type StatusFn = Box<dyn Fn(Option<Status>) + Send + Sync>;
 
+#[derive(Default)]
+struct LoginLimits {
+    failures: HashMap<Ipv4Addr, (u8, Instant)>,
+    next_cleanup: Option<Instant>,
+}
+
+impl LoginLimits {
+    fn check(&mut self, ip: Ipv4Addr, now: Instant, matches: impl FnOnce() -> bool) -> Result<(), u8> {
+        if ip == Ipv4Addr::LOCALHOST {
+            return matches().then_some(()).ok_or(1);
+        }
+        // Expire inactive counters. A blocked request never extends its own lockout.
+        if self.next_cleanup.is_none_or(|at| now >= at) {
+            self.failures.retain(|_, (_, last)| now.duration_since(*last) < Duration::from_secs(900));
+            self.next_cleanup = Some(now + Duration::from_secs(60));
+        }
+        if let Some(&(count, last)) = self.failures.get(&ip) {
+            let seconds = match count { 0..=4 => 0, 5..=9 => 30, _ => 300 };
+            if now.duration_since(last) < Duration::from_secs(seconds) {
+                return Err(3);
+            }
+        }
+        if matches() {
+            self.failures.remove(&ip);
+            Ok(())
+        } else {
+            let entry = self.failures.entry(ip).or_insert((0, now));
+            *entry = (entry.0.saturating_add(1), now);
+            Err(1)
+        }
+    }
+}
+
 pub struct Server {
     pub opts: Options,
     pub host: Arc<dyn Host>,
     pub udp: Arc<Udp>,
     password: Mutex<String>,
+    login_limits: Mutex<LoginLimits>,
     /// Off: new connections are refused and discovery stays silent (sockets stay bound, so
     /// switching back on is instant).
     enabled: Arc<AtomicBool>,
@@ -83,6 +119,7 @@ impl Server {
         let enabled = Arc::new(AtomicBool::new(true));
         let who = host.who();
         let server = Arc::new(Server {
+            login_limits: Mutex::default(),
             password: Mutex::new(opts.password.clone()),
             host,
             udp,
@@ -169,6 +206,10 @@ impl Server {
         if let Some(f) = self.on_status.lock().unwrap().as_ref() {
             f(s);
         }
+    }
+
+    pub(crate) fn authenticate(&self, ip: Ipv4Addr, pw: &[u8]) -> Result<(), u8> {
+        self.login_limits.lock().unwrap().check(ip, Instant::now(), || self.password_matches(pw))
     }
 
     pub fn password_matches(&self, pw: &[u8]) -> bool {
@@ -260,4 +301,30 @@ fn start_discovery(server: &Arc<Server>, port: u16, tcp_port: u16) -> Result<()>
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn lockouts_escalate_per_peer_and_reset_on_success() {
+        let mut limits = LoginLimits::default();
+        let mut now = Instant::now();
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        for index in 1..=10 {
+            assert_eq!(limits.check(ip, now, || false), Err(1));
+            if index >= 5 {
+                assert_eq!(limits.check(ip, now, || panic!("checked during lockout")), Err(3));
+                now += Duration::from_secs(30);
+            }
+            assert!(limits.check(Ipv4Addr::new(192, 0, 2, 2), now, || true).is_ok());
+            assert_eq!(limits.check(Ipv4Addr::LOCALHOST, now, || false), Err(1));
+        }
+        assert_eq!(limits.check(ip, now, || true), Err(3));
+        now += Duration::from_secs(270);
+        assert_eq!(limits.check(ip, now, || true), Ok(()));
+        assert_eq!(limits.check(ip, now, || false), Err(1));
+        assert_eq!(limits.check(ip, now, || true), Ok(()));
+    }
 }

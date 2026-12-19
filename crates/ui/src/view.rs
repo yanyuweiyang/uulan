@@ -70,6 +70,11 @@ pub struct MainView {
     show_host_password: bool,
     /// 自定义密码: the input, whether it is open, and why the last try was refused.
     host_pw: Entity<InputState>,
+    qr_password: bool,
+    confirm_p2p_reset: bool,
+    p2p_settings_open: bool,
+    relay_urls: Entity<InputState>,
+    id_server: Entity<InputState>,
     editing_host_pw: bool,
     host_pw_error: Option<&'static str>,
     /// Inline MAC address editor on an offline SavedHost row.
@@ -131,7 +136,11 @@ impl MainView {
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
 
-        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("被控端 IP，例如 192.168.1.20"));
+        let relays = s.cfg.host.p2p_relay_urls.join(", ");
+        let server = s.cfg.host.p2p_id_server.clone();
+        let relay_urls = cx.new(|cx| InputState::new(window, cx).placeholder("多个中继 URL 用逗号分隔").default_value(relays));
+        let id_server = cx.new(|cx| InputState::new(window, cx).placeholder("短 ID 服务 URL（预留）").default_value(server));
+        let addr = cx.new(|cx| InputState::new(window, cx).placeholder("IP、设备 ID 或 P2P 邀请链接"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
@@ -243,6 +252,11 @@ impl MainView {
             display,
             display_ids: Vec::new(),
             show_host_password: false,
+            qr_password: false,
+            confirm_p2p_reset: false,
+            p2p_settings_open: false,
+            relay_urls,
+            id_server,
             host_pw,
             editing_host_pw: false,
             editing_mac: None,
@@ -630,7 +644,7 @@ impl MainView {
                     .py_2()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("正在搜索局域网里的设备…  请确认对方已打开 uulan 并允许被控，两台电脑在同一局域网。也可以在下面直接输入 IP。"),
+                    .child("正在搜索局域网里的设备…  请确认对方已打开 uulan 并允许被控，两台电脑在同一局域网。也可以在下面直接输入 IP 或设备 ID。"),
             );
         }
         for (i, f) in found.iter().enumerate() {
@@ -643,7 +657,9 @@ impl MainView {
             for (i, h) in recent.iter().enumerate() {
                 let selected = target.as_ref().is_some_and(|(a, p)| *a == h.addr && *p == h.port);
                 let title = if h.name.is_empty() { h.addr.clone() } else { h.name.clone() };
+                let lan = uulan_core::target::Target::is_lan(&h.addr);
                 let sub = match &h.mac {
+                    _ if !lan => format!("{}  ·  远程设备 (P2P)", h.addr),
                     Some(m) => format!("{}  ·  {m}  ·  离线或未响应", target_string(&h.addr, h.port)),
                     None => format!("{}  ·  离线或未响应", target_string(&h.addr, h.port)),
                 };
@@ -658,7 +674,7 @@ impl MainView {
                 let mut row = list_row(("recent", i), selected, &theme)
                     .child(dot(theme.muted_foreground.opacity(0.5)))
                     .child(card_text(title, sub, os_name(h.os), false, &theme));
-                if has_mac {
+                if lan && has_mac {
                     row = row.child(
                         Button::new(("wake", i))
                             .label(if is_waking { "唤醒中" } else { "唤醒" })
@@ -674,7 +690,7 @@ impl MainView {
                     );
                 }
                 row = row
-                    .child(
+                    .when(lan, |row| row.child(
                         Button::new(("edit-mac", i))
                             .label("MAC")
                             .ghost()
@@ -683,7 +699,7 @@ impl MainView {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.edit_mac(&a_mac, p_mac, cur_mac.as_deref(), window, cx);
                             })),
-                    )
+                    ))
                     .child(
                         Button::new(("forget", i))
                             .icon(IconName::X)
@@ -909,7 +925,7 @@ impl MainView {
         let message = s.message.as_ref().map(|m| (m.error, m.text.clone()));
         let waking = s.waking.clone();
         let wake_retry = s.last_failed_target.as_ref().and_then(|(fa, fp)| {
-            (s.running.is_none() && waking.is_none())
+            (s.running.is_none() && waking.is_none() && uulan_core::target::Target::is_lan(fa))
                 .then(|| s.cfg.host(fa, *fp))
                 .flatten()
                 .filter(|h| h.mac.as_deref().and_then(uulan_core::wol::parse_mac).is_some())
@@ -1226,6 +1242,69 @@ impl MainView {
             .into_any_element()
     }
 
+    fn p2p_host_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        use uulan_core::target::{ConnPath, P2pState, Target};
+        let s = self.state.read(cx);
+        let enabled = s.cfg.host.p2p_enabled;
+        let status = s.p2p_status();
+        let state = match status.state {
+            P2pState::Connecting => "连接中",
+            P2pState::Offline => "离线",
+            P2pState::Online => "在线",
+        };
+        let mut block = v_flex().gap_2().child(setting_row(
+            "允许 P2P 跨网络连接", Some(state.into()),
+            Switch::new("p2p-enabled").checked(enabled).on_click(cx.listener(|this, on: &bool, _, cx| {
+                this.state.update(cx, |s, cx| s.update_p2p(|cfg| cfg.p2p_enabled = *on, false, cx));
+            })), true, cx.theme(),
+        ));
+        if !enabled { return block.into_any_element(); }
+        if let Some(relay) = status.relay_url { block = block.child(format!("中继：{relay}")); }
+        if let Some(peer) = status.remote_id {
+            let path = match status.path {
+                Some(ConnPath::Direct(_)) => "P2P 直连",
+                Some(ConnPath::Relay(_)) => "中继 Relay",
+                None => "P2P",
+            };
+            block = block.child(format!("{path} · {}", peer.chars().take(12).collect::<String>()));
+        }
+        if let Some(id) = status.endpoint_id {
+            let invitation = Target::invitation(&id, self.qr_password.then_some(s.cfg.host.password.as_str()));
+            block = block.child(format!("设备 ID：{id}")).child(
+                h_flex().gap_2()
+                    .child(Button::new("p2p-id-copy").label("复制设备 ID").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+                    }))
+                    .child(Button::new("p2p-reset").label(if self.confirm_p2p_reset { "确认更换设备 ID" } else { "重置密钥" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.confirm_p2p_reset {
+                                this.state.update(cx, |s, cx| s.update_p2p(|_| {}, true, cx));
+                            }
+                            this.confirm_p2p_reset = !this.confirm_p2p_reset;
+                            cx.notify();
+                        })))
+                    .child(Checkbox::new("p2p-qr-pw").label("二维码包含密码").checked(self.qr_password)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| { this.qr_password = *on; cx.notify(); })))
+            );
+            if let Ok(code) = qrcode::QrCode::new(invitation.as_bytes()) {
+                let width = code.width();
+                let side = px(((width + 8) * 3) as f32);
+                block = block.child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    window.paint_quad(fill(bounds, rgb(0xffffff)));
+                    for y in 0..width {
+                        for x in 0..width {
+                            if code[(x, y)] == qrcode::Color::Dark {
+                                let origin = bounds.origin + point(px(((x+4)*3) as f32), px(((y+4)*3) as f32));
+                                window.paint_quad(fill(Bounds::new(origin, size(px(3.), px(3.))), rgb(0)));
+                            }
+                        }
+                    }
+                }).size(side));
+            }
+        }
+        block.into_any_element()
+    }
+
     fn host_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let theme = cx.theme().clone();
@@ -1411,6 +1490,7 @@ impl MainView {
             .gap_5()
             .child(page_header("本机", "让其他设备控制这台电脑", None, &theme))
             .children(perm_top)
+            .child(self.p2p_host_controls(cx))
             .child(
                 group(&theme)
                     .child(setting_row(
@@ -1545,6 +1625,22 @@ impl MainView {
         v_flex()
             .gap_5()
             .child(page_header("设置", "保存在本机，下次启动沿用", None, &theme))
+            .child(v_flex().gap_2().child(
+                Button::new("p2p-settings").label(if self.p2p_settings_open { "收起 P2P 设置" } else { "展开 P2P 设置" })
+                    .on_click(cx.listener(|this, _, _, cx| { this.p2p_settings_open = !this.p2p_settings_open; cx.notify(); }))
+            ).when(self.p2p_settings_open, |d| d
+                .child(form_row("中继 URL", Input::new(&self.relay_urls), &theme))
+                .child(form_row("短 ID 服务", Input::new(&self.id_server), &theme))
+                .child(Button::new("save-p2p").label("保存 P2P 设置").on_click(cx.listener(|this, _, _, cx| {
+                    let relays = this.relay_urls.read(cx).value().split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|s| !s.is_empty()).map(str::to_owned).collect();
+                    let server = this.id_server.read(cx).value().trim().to_owned();
+                    this.state.update(cx, |s, cx| s.update_p2p(|cfg| {
+                        cfg.p2p_relay_urls = relays;
+                        cfg.p2p_id_server = server;
+                    }, false, cx));
+                })))
+            ))
             .child(
                 v_flex().gap_2().child(section("外观", &theme)).child(group(&theme).child(setting_row(
                     "主题",

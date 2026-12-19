@@ -24,6 +24,33 @@ pub const DEFAULT_PACE_MBPS: u64 = 750;
 /// `VideoEncoder.backlogLimitUs` in Swift): a slow link gets the freshest capture once it drains.
 pub const BACKLOG_HOLD_US: u64 = 25_000;
 
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketSize {
+    Full,
+    Small,
+    Tiny,
+}
+
+impl PacketSize {
+    pub fn from_mode(mode: u8) -> Option<Self> {
+        match mode {
+            0 => Some(Self::Full),
+            1 => Some(Self::Small),
+            2 => Some(Self::Tiny),
+            _ => None,
+        }
+    }
+
+    fn fragment(self) -> (usize, u8) {
+        match self {
+            Self::Full => (MAX_PAYLOAD, 0),
+            Self::Small => (SMALL_PAYLOAD, VIDEO_F_SMALL),
+            Self::Tiny => (TINY_PAYLOAD, VIDEO_F_TINY),
+        }
+    }
+}
+
 /// Per-session callbacks for input that arrives over UDP.
 pub struct Handlers {
     pub mouse_move: Box<dyn Fn(u16, u16) + Send + Sync>,
@@ -155,7 +182,7 @@ pub struct Udp {
     rtt_us: AtomicU64,
     audio_seq: AtomicU64,
     /// The session's viewer asked for small video packets (T_SMALL_PACKETS).
-    small: AtomicBool,
+    packet_size: AtomicU8,
     /// Adaptive XOR FEC parity group size (0 = disabled, 2..=16 = fragments per parity packet).
     fec_group: AtomicU8,
     /// `close`d: the threads end (tests; a real host keeps its socket for the process).
@@ -216,7 +243,7 @@ impl Udp {
             pace_mbps: AtomicU64::new(DEFAULT_PACE_MBPS),
             rtt_us: AtomicU64::new(0),
             audio_seq: AtomicU64::new(0),
-            small: AtomicBool::new(false),
+            packet_size: AtomicU8::new(PacketSize::Full as u8),
             fec_group: AtomicU8::new(0),
             closed: AtomicBool::new(false),
             stats: Stats::default(),
@@ -270,7 +297,7 @@ impl Udp {
             };
         }
         self.mouse_in.lock().unwrap().clear();
-        self.small.store(false, Relaxed);
+        self.packet_size.store(PacketSize::Full as u8, Relaxed);
         self.fec_group.store(0, Relaxed);
         self.pace_mbps.store(DEFAULT_PACE_MBPS, Relaxed);
         self.rtt_us.store(0, Relaxed);
@@ -285,9 +312,9 @@ impl Udp {
 
     /// T_SMALL_PACKETS of session `token`: for the frames from here on (one already sent keeps
     /// its fragments, so it can still be repaired).
-    pub fn set_small_packets(&self, token: u32, on: bool) {
+    pub fn set_packet_size(&self, token: u32, size: PacketSize) {
         if self.peer.read().unwrap().token == token {
-            self.small.store(on, Relaxed);
+            self.packet_size.store(size as u8, Relaxed);
         }
     }
 
@@ -300,7 +327,7 @@ impl Udp {
             *p = Peer::default();
         }
         self.mouse_in.lock().unwrap().clear();
-        self.small.store(false, Relaxed);
+        self.packet_size.store(PacketSize::Full as u8, Relaxed);
         self.fec_group.store(0, Relaxed);
         self.pace_mbps.store(DEFAULT_PACE_MBPS, Relaxed);
         self.reset_queues();
@@ -350,14 +377,14 @@ impl Udp {
     }
 
     pub fn set_pace_mbps(&self, mbps: u64) {
-        self.pace_mbps.store(mbps.clamp(20, 2000), Relaxed);
+        self.pace_mbps.store(mbps.clamp(4, 2000), Relaxed);
     }
 
     /// How long the video bytes still waiting to be sent take at the current pacing rate. The Mac
     /// encoders hold new captures while it is over [`BACKLOG_HOLD_US`].
     pub fn backlog_us(&self) -> u64 {
         let b = self.backlog.load(Relaxed).max(0) as u64;
-        b * 8 / self.pace_mbps.load(Relaxed).max(20)
+        b * 8 / self.pace_mbps.load(Relaxed)
     }
 
     /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
@@ -388,6 +415,23 @@ impl Udp {
         for &v in pcm {
             w.i16(v);
         }
+        self.queue_audio(w, token);
+    }
+
+    pub(crate) fn send_opus(&self, packet: &[u8], capture_us: u64, token: u32) {
+        let seq = self.audio_seq.fetch_add(1, Relaxed) as u32 + 1;
+        let mut w = Writer::with_capacity(32 + packet.len());
+        w.udp_header(U_AUDIO, AUDIO_F_OPUS, token)
+            .u32(seq)
+            .u64(capture_us)
+            .u32(48_000)
+            .u8(2)
+            .u16(uulan_core::audio_codec::FRAMES as u16)
+            .bytes(packet);
+        self.queue_audio(w, token);
+    }
+
+    fn queue_audio(&self, w: Writer, token: u32) {
         let mut q = self.q.lock().unwrap();
         q.audio.push((w.0, token));
         q.wake = true;
@@ -608,7 +652,7 @@ struct Entry {
     frame_id: u32,
     token: u32,
     count: usize,
-    /// Bytes per fragment: MAX_PAYLOAD or SMALL_PAYLOAD.
+    /// Fragment size when this frame was first sent, retained for retransmissions.
     unit: usize,
     sent: Cell<usize>,
     /// When each fragment was last retransmitted (now_us, 0 = never).
@@ -697,7 +741,7 @@ impl Sender {
                     has_high = false;
                 }
             }
-            self.mbps = self.udp.pace_mbps.load(Relaxed).max(20);
+            self.mbps = self.udp.pace_mbps.load(Relaxed);
             if has_high {
                 self.drain_high();
             }
@@ -749,7 +793,7 @@ impl Sender {
         let s = &mut self.scratch;
         s[0..2].copy_from_slice(&MAGIC.to_le_bytes());
         s[2] = U_VIDEO;
-        s[3] = e.flags | if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
+        s[3] = e.flags;
         s[4..8].copy_from_slice(&e.token.to_le_bytes());
         s[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
         s[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
@@ -837,7 +881,7 @@ impl Sender {
             self.udp.backlog.fetch_sub(total, Relaxed);
             return;
         };
-        let unit = if self.udp.small.load(Relaxed) { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        let (unit, size_flag) = PacketSize::from_mode(self.udp.packet_size.load(Relaxed)).unwrap_or(PacketSize::Full).fragment();
         let count = job.data.len().div_ceil(unit).max(1);
         if count > u16::MAX as usize {
             self.udp.backlog.fetch_sub(total, Relaxed);
@@ -847,7 +891,7 @@ impl Sender {
         let encode_done_us = job.encode_done_us;
         let e = Rc::new(Entry {
             data: job.data,
-            flags: job.flags,
+            flags: job.flags | size_flag,
             capture_us: job.capture_us,
             frame_id: job.frame_id,
             token: job.token,
@@ -869,7 +913,7 @@ impl Sender {
             let g = self.udp.fec_group.load(Relaxed);
             if g >= 2 && count >= 2 { g.min(16) as usize } else { 0 }
         };
-        let pkt_flags = e.flags | if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
+        let pkt_flags = e.flags;
         let mut unsent = total;
         for i in 0..count {
             let len = self.send_fragment(&e, i, to);
@@ -1108,6 +1152,7 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(1));
         }
+        udp.set_packet_size(TOKEN, PacketSize::Tiny);
         udp.set_fec_group(TOKEN, 2);
         udp.send_frame(vec![0x5A; MAX_PAYLOAD * 2 + 50], VIDEO_F_REGION, now_us(), 0, 1, TOKEN);
         let mut saw_fec_region = false;
@@ -1115,6 +1160,10 @@ mod tests {
         let end = Instant::now() + Duration::from_millis(200);
         while Instant::now() < end {
             if let Ok(n) = viewer.recv(&mut buf) {
+                if matches!(buf[2], U_VIDEO | U_VIDEO_FEC) {
+                    assert_ne!(buf[3] & VIDEO_F_TINY, 0);
+                    assert!(n <= FEC_HEADER + TINY_PAYLOAD);
+                }
                 if n >= FEC_HEADER && buf[2] == U_VIDEO_FEC {
                     saw_fec_region |= buf[3] & VIDEO_F_REGION != 0;
                 }

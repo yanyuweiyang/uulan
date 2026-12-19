@@ -2,6 +2,7 @@
 //! the running viewer session and this computer's host.
 
 use crate::update::InstallStage;
+use uulan_core::target::{P2pStatus, Target};
 use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
@@ -131,7 +132,7 @@ impl Scanner {
                 let mut f = discovery::discover(port, Duration::from_millis(800));
                 let probes = saved.lock().unwrap().clone();
                 for (addr, port) in probes {
-                    if f.iter().any(|x| x.addr.to_string() == addr && x.port == port) {
+                    if !Target::is_lan(&addr) || f.iter().any(|x| x.addr.to_string() == addr && x.port == port) {
                         continue;
                     }
                     if let Some(p) = discovery::probe(&addr, port, Duration::from_millis(450)) {
@@ -199,6 +200,7 @@ fn perm_warning(perms: &[Permission]) -> Option<PermissionWarning> {
 /// A connection that would show this computer inside itself, endlessly: to its own address, or
 /// back to the computer that is controlling it right now.
 struct LoopCheck {
+    p2p: P2pStatus,
     peer: Option<std::net::Ipv4Addr>,
     peer_name: Option<String>,
     same_name: bool,
@@ -208,6 +210,19 @@ impl LoopCheck {
     /// Why not to connect to `addr` (resolving a name may take a moment: the session thread).
     fn refuse(&self, addr: &str, port: u16) -> Option<String> {
         use std::net::{IpAddr, ToSocketAddrs};
+        if let Ok(Target::P2p { endpoint_id, .. }) = Target::parse(addr, port) {
+            return if self.p2p.endpoint_id.as_ref() == Some(&endpoint_id) {
+                Some("这是本机的设备 ID，请选择另一台电脑".into())
+            } else if self
+                .p2p
+                .remote_id
+                .as_deref()
+                .is_some_and(|r| r == endpoint_id || (r.len() >= 10 && endpoint_id.starts_with(r)))
+            {
+                Some("这台设备正在控制本机，请先断开连接".into())
+            } else { None };
+        }
+        if !Target::is_lan(addr) { return Some("短 ID 解析服务尚未启用，请输入完整设备 ID".into()); }
         let ips: Vec<std::net::Ipv4Addr> = (addr, port)
             .to_socket_addrs()
             .map(|a| {
@@ -236,23 +251,14 @@ impl LoopCheck {
 
 /// "addr" or "addr:port" -> (addr, port).
 pub fn parse_target(s: &str) -> Option<(String, u16)> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some((h, p)) = s.rsplit_once(':') {
-        if !h.contains(':') {
-            if let Ok(p) = p.parse::<u16>() {
-                return Some((h.to_string(), p));
-            }
-        }
-    }
-    Some((s.to_string(), DEFAULT_PORT))
+    Target::parse(s, DEFAULT_PORT).ok().map(|t| t.logical_address())
 }
 
 pub fn target_string(addr: &str, port: u16) -> String {
     if port == DEFAULT_PORT {
         addr.to_string()
+    } else if addr.contains(':') {
+        format!("[{addr}]:{port}")
     } else {
         format!("{addr}:{port}")
     }
@@ -667,28 +673,9 @@ impl AppState {
         if self.running.is_some() {
             return;
         }
-        let Some((addr, port)) = parse_target(target) else {
-            self.set_message(true, "请输入被控端的 IP 地址，或在上方选择设备");
-            return;
-        };
-        if password.is_empty() {
-            self.set_message(true, "请输入密码（被控端的「本机」页或托盘图标里可以看到）");
-            return;
-        }
-        let native = self.native_size(Some(&(addr.clone(), port)));
-        let host_os = self.found_for(&addr, port).map(|f| f.os);
-        let req = SessionRequest {
-            addr,
-            port,
-            password: password.to_string(),
-            display_id: self.display_id,
-            native,
-            host_os,
-            settings: self.cfg.settings.clone(),
-            hevc_available: self.hevc.unwrap_or(true),
-            size_override: None,
-            bitrate_override: None,
-            screen: None,
+        let req = match self.build_connect_request(target, password) {
+            Ok(req) => req,
+            Err(e) => { self.set_message(true, e); return; }
         };
         let remember = self.remember;
         self.last_failed_target = None;
@@ -709,13 +696,21 @@ impl AppState {
     }
 
     pub fn build_connect_request(&self, target: &str, password: &str) -> Result<SessionRequest, &'static str> {
-        let (addr, port) = parse_target(target).ok_or("请输入被控端的 IP 地址，或在上方选择设备")?;
+        let target = Target::parse(target, DEFAULT_PORT).map_err(|_| "请输入被控端 IP 或设备 ID")?;
+        let (addr, port) = target.logical_address();
+        let wan = matches!(target, Target::P2p { .. });
+        let password = match &target {
+            Target::P2p { password: Some(pw), .. } => pw.as_str(),
+            Target::ShortId(_) => return Err("短 ID 解析服务尚未启用，请输入完整设备 ID"),
+            _ => password,
+        };
         if password.is_empty() {
             return Err("请输入密码（被控端的「本机」页或托盘图标里可以看到）");
         }
         let native = self.native_size(Some(&(addr.clone(), port)));
         let host_os = self.found_for(&addr, port).map(|f| f.os);
         Ok(SessionRequest {
+            wan,
             addr,
             port,
             password: password.to_string(),
@@ -733,6 +728,7 @@ impl AppState {
     /// Sends a WOL magic packet and polls for the host to come online (up to 45 s).
     /// When `connect` is `Some`, automatically starts the session once reachable.
     pub fn wake_host(&mut self, addr: &str, port: u16, connect: Option<SessionRequest>, cx: &mut Context<Self>) {
+        if !Target::is_lan(addr) { return; }
         let Some(saved) = self.cfg.host(addr, port).cloned() else {
             self.set_message(true, "未找到该设备的保存记录，请先填写 MAC 地址");
             cx.notify();
@@ -855,7 +851,7 @@ impl AppState {
             .and_then(name_of)
             .or_else(|| self.cfg.hosts.iter().find(|h| h.addr == target).map(|h| h.name.clone()));
         let same_name = peer_name.is_some() && target_name == peer_name;
-        LoopCheck { peer, peer_name, same_name }
+        LoopCheck { peer, peer_name, same_name, p2p: self.p2p_status() }
     }
 
     pub fn stop_session(&mut self) {
@@ -906,6 +902,22 @@ impl AppState {
 
     pub fn host_supported(&self) -> bool {
         self.platform.host.is_some()
+    }
+
+    pub fn p2p_status(&self) -> P2pStatus {
+        self.host().map_or_else(P2pStatus::default, |h| h.p2p_status())
+    }
+
+    pub fn update_p2p(&mut self, edit: impl FnOnce(&mut uulan_core::config::HostConfig), reset: bool, cx: &mut Context<Self>) {
+        let Some(h) = self.host() else { return };
+        let mut cfg = self.cfg.host.clone();
+        edit(&mut cfg);
+        let result = if reset { h.reset_p2p_key(&mut cfg) } else { h.set_p2p_config(&mut cfg) };
+        match result {
+            Ok(()) => { self.cfg.host = cfg; self.cfg.save(); self.host_error = None; }
+            Err(error) => self.host_error = Some(error),
+        }
+        cx.notify();
     }
 
     fn host(&self) -> Option<Arc<dyn HostBackend>> {
@@ -965,17 +977,17 @@ impl AppState {
     fn watch_permissions(&mut self, cx: &mut Context<Self>) {
         let Some(h) = self.host() else { return };
         let perms = h.permissions();
-        if perms.is_empty() {
-            return;
-        }
         let snapshot = move |p: &[Permission]| (p.iter().map(|p| p.granted).collect::<Vec<_>>(), perm_warning(p));
+        let mut last_p2p = h.p2p_status();
         let mut last = snapshot(&perms);
         self.perm_warning = last.1;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let now = snapshot(&h.permissions());
-                if now != last {
+                let status = h.p2p_status();
+                if now != last || status != last_p2p {
+                    last_p2p = status;
                     last = now;
                     let warning = last.1;
                     if this
@@ -1090,12 +1102,24 @@ mod tests {
     use super::LoopCheck;
 
     #[test]
+    fn refuses_local_and_controlling_endpoint_ids() {
+        let id = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let target = format!("p2p:{id}");
+        let mut check = LoopCheck { p2p: Default::default(), peer: None, peer_name: None, same_name: false };
+        assert!(check.refuse(&target, 47800).is_none());
+        check.p2p.endpoint_id = Some(id.into());
+        assert!(check.refuse(&target, 47800).unwrap().contains("本机"));
+        check.p2p.remote_id = check.p2p.endpoint_id.take();
+        assert!(check.refuse(&target, 47800).unwrap().contains("正在控制"));
+    }
+
+    #[test]
     fn refuses_connections_that_loop_back() {
-        let none = LoopCheck { peer: None, peer_name: None, same_name: false };
+        let none = LoopCheck { p2p: Default::default(), peer: None, peer_name: None, same_name: false };
         assert!(none.refuse("127.0.0.1", 47800).unwrap().contains("自己的地址"));
         assert!(none.refuse("localhost", 47800).is_some());
         assert!(none.refuse("203.0.113.9", 47800).is_none());
-        let controlled = LoopCheck { peer: Some("203.0.113.9".parse().unwrap()), peer_name: Some("MacMini".into()), same_name: false };
+        let controlled = LoopCheck { p2p: Default::default(), peer: Some("203.0.113.9".parse().unwrap()), peer_name: Some("MacMini".into()), same_name: false };
         assert!(controlled.refuse("203.0.113.9", 47800).unwrap().contains("「MacMini」正在控制这台电脑"));
         assert!(controlled.refuse("203.0.113.10", 47800).is_none());
         // The same computer on another of its addresses, known by name.

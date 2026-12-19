@@ -8,6 +8,10 @@ publish = false
 description = "uulan protocol, settings, discovery and viewer network session"
 
 [dependencies]
+data-encoding = "2"
+ed25519-dalek = { version = "2", default-features = false }
+form_urlencoded = "1"
+opus-rs = "0.1.42"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 anyhow = "1"
 socket2 = "0.5"

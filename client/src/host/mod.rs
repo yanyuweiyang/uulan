@@ -96,6 +96,14 @@ fn open_log_named(name: &str) {
 /// The host: the shared engine (crates/host-core) on this PC's adapters (platform.rs).
 pub struct Server {
     core: Arc<uulan_host_core::Server>,
+    p2p: Mutex<Option<ActiveBridge>>,
+    peer: Arc<Mutex<PeerLabel>>,
+}
+
+struct ActiveBridge {
+    key: String,
+    relays: Vec<String>,
+    bridge: uulan_p2p::P2pHostBridge,
 }
 
 /// The current session in a line for the UI: "{ip} · {w}×{h} · {display}".
@@ -103,15 +111,87 @@ fn status_text(s: &uulan_host_core::Status) -> String {
     format!("{} · {}×{} · {}", s.peer, s.size.0, s.size.1, s.display)
 }
 
+#[derive(Default)]
+struct PeerLabel {
+    raw: Option<String>,
+    route: Option<(String, uulan_core::target::ConnPath)>,
+    callback: Option<Box<dyn Fn(Option<String>) + Send>>,
+}
+
+impl PeerLabel {
+    fn publish(&self) {
+        let Some(callback) = &self.callback else { return };
+        let label = self.raw.as_ref().map(|raw| {
+            if let (Some(rest), Some((id, path))) = (raw.strip_prefix("127.0.0.1 · "), &self.route) {
+                let path = match path {
+                    uulan_core::target::ConnPath::Direct(_) => "P2P 直连",
+                    uulan_core::target::ConnPath::Relay(_) => "中继 Relay",
+                };
+                return format!("{} · {path} · {rest}", id.chars().take(10).collect::<String>());
+            }
+            raw.clone()
+        });
+        callback(label);
+    }
+}
+
 impl Server {
+    /// Own one endpoint for the lifetime of the enabled configuration. Use the bound
+    /// UDP port: with ephemeral ports it is independent of the TCP port.
+    pub fn configure_p2p(&self, cfg: &crate::config::HostConfig, accepting: bool) -> Result<()> {
+        let mut active = self.p2p.lock().unwrap();
+        if !accepting || !cfg.p2p_enabled || cfg.password.is_empty() {
+            self.remove_bridge(&mut active);
+            return Ok(());
+        }
+        if active.as_ref().is_some_and(|a| a.key == cfg.p2p_secret_key && a.relays == cfg.p2p_relay_urls) {
+            return Ok(());
+        }
+        self.remove_bridge(&mut active);
+        let bridge = uulan_p2p::P2pHostBridge::start(
+            self.core.port(), self.core.udp.port, &cfg.p2p_secret_key, &cfg.p2p_relay_urls,
+        )?;
+        let peer = self.peer.clone();
+        bridge.on_peer_changed(move |route| {
+            let mut peer = peer.lock().unwrap();
+            peer.route = route;
+            peer.publish();
+        });
+        *active = Some(ActiveBridge {
+            key: cfg.p2p_secret_key.clone(), relays: cfg.p2p_relay_urls.clone(), bridge,
+        });
+        Ok(())
+    }
+
+    fn remove_bridge(&self, active: &mut Option<ActiveBridge>) {
+        if active.take().is_some() {
+            let mut peer = self.peer.lock().unwrap();
+            peer.route = None;
+            peer.publish();
+        }
+    }
+
+    pub fn stop_p2p(&self) {
+        self.remove_bridge(&mut self.p2p.lock().unwrap());
+    }
+
+    pub fn p2p_status(&self) -> uulan_core::target::P2pStatus {
+        self.p2p.lock().unwrap().as_ref().map(|a| a.bridge.status()).unwrap_or_default()
+    }
+
     /// Takes effect for the next connection.
     pub fn set_password(&self, pw: &str) {
         self.core.set_password(pw);
     }
 
     pub fn set_on_status(&self, f: Box<dyn Fn(Option<String>) + Send>) {
-        let f = Mutex::new(f);
-        self.core.set_on_status(move |s| (f.lock().unwrap())(s.as_ref().map(status_text)));
+        self.peer.lock().unwrap().callback = Some(f);
+        let peer = self.peer.clone();
+        self.core.set_on_status(move |s| {
+            let mut peer = peer.lock().unwrap();
+            peer.raw = s.as_ref().map(status_text);
+            peer.publish();
+        });
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -437,7 +517,7 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
             ..Default::default()
         },
     )?;
-    let server = Arc::new(Server { core });
+    let server = Arc::new(Server { core, p2p: Mutex::default(), peer: Arc::default() });
     let ds = displays::all();
     log(format!(
         "displays: {}",

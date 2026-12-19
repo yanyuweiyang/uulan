@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn a_full_link_is_acted_on_between_the_evaluations() {
-        let ctrl = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let ctrl = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
         let mut a = Adaptation::new(ctrl, PaceController::default(), true);
         let host = HostInterval { cap_frames: 30, enc_frames: 30, ..Default::default() };
         let mut tick = |t: u64, rtt| a.tick(&host, &[delta(rtt)], t, false, t);
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn evaluates_once_a_second_and_steps_resolution_down() {
-        let ctrl = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let ctrl = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
         let mut a = Adaptation::new(ctrl, PaceController::default(), true);
         let host = HostInterval { cap_frames: 30, enc_frames: 30, ..Default::default() };
         let mut t = 5_000_000u64;
@@ -256,7 +256,7 @@ mod tests {
         // to BACKLOG_HOLD_US waits (20 ms here), whole pictures make that wait too. Only theirs
         // turns the bitrate down; region updates' only beyond the hold.
         let run = |regions: bool, wait_us: u64| {
-            let ctrl = AdaptiveController::new(3840, 2160, 144, 144, 179_159, 0);
+            let ctrl = AdaptiveController::new(3840, 2160, 144, 144, 179_159, 0, false);
             let mut a = Adaptation::new(ctrl, PaceController::default(), true);
             let host = HostInterval {
                 cap_frames: 60,
@@ -284,7 +284,7 @@ mod tests {
     /// seconds congested (in all, and after the first 30), seconds at a lower resolution, and the
     /// bitrate at the end.
     fn over_link(ask: u32, link: u32) -> (u32, u32, u32, u32) {
-        let mut c = AdaptiveController::new(3840, 2160, 144, 144, ask, 0);
+        let mut c = AdaptiveController::new(3840, 2160, 144, 144, ask, 0, false);
         let mut g = CongestLadder::default();
         let (mut congested, mut late, mut low) = (0, 0, 0);
         for s in 1..=180u64 {
@@ -330,7 +330,7 @@ mod tests {
     /// 250 ms (what a full Wi-Fi link showed), stepped every 50 ms, the viewer reporting every
     /// 500 ms: per second the bitrate, the resolution step, the smallest queue (ms) and the loss.
     fn through_queue(w: u32, h: u32, fps: u32, ask: u32, link: impl Fn(u64) -> u32, secs: u64) -> Vec<(u64, u32, usize, f64, f64)> {
-        let mut a = Adaptation::new(AdaptiveController::new(w, h, fps, fps, ask, 0), PaceController::default(), true);
+        let mut a = Adaptation::new(AdaptiveController::new(w, h, fps, fps, ask, 0, false), PaceController::default(), true);
         let (mut backlog, mut sent, mut lost, mut qmin, mut qmax) = (0f64, 0f64, 0f64, f64::MAX, 0f64);
         let mut seconds = Vec::new();
         for step in 1..=secs * 20 {

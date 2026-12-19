@@ -185,10 +185,10 @@ SectionEnd
 ; Runs after the copy, with the choices above.
 Section "-setup"
   ; The app listens for viewers; a firewall prompt never shows for the service, and the user may
-  ; miss it for the app. Private and domain networks, like the prompt's default.
+  ; miss it for the app. Public networks also need inbound UDP for P2P hole punching.
   nsExec::Exec 'netsh advfirewall firewall delete rule name="${FWRULE}"'
   Pop $0
-  nsExec::Exec 'netsh advfirewall firewall add rule name="${FWRULE}" dir=in action=allow program="$INSTDIR\uulan.exe" enable=yes profile=private,domain'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="${FWRULE}" dir=in action=allow program="$INSTDIR\uulan.exe" enable=yes profile=any'
   Pop $0
 
   ${If} ${SectionIsSelected} ${SecService}

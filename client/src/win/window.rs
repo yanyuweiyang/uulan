@@ -51,6 +51,7 @@ pub(super) fn session_screen(req: &SessionRequest) -> Option<(u16, u16, u16)> {
 }
 
 pub struct Config {
+    pub tunnel: Option<uulan_p2p::P2pViewerTunnel>,
     pub req: SessionRequest,
     pub ctl: SessionCtl,
     pub shared: Arc<Shared>,
@@ -140,6 +141,7 @@ struct Ui {
     streams: Sender<Stream>,
     /// Current settings (changed from the menu).
     req: RefCell<SessionRequest>,
+    tunnel: Option<uulan_p2p::P2pViewerTunnel>,
     /// Last request that connected, to fall back to.
     good: RefCell<SessionRequest>,
     conn: RefCell<Option<Conn>>,
@@ -416,6 +418,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             }))
         };
         let ui = Rc::new(Ui {
+            tunnel: cfg.tunnel,
             hwnd,
             video_wnd,
             bar,
@@ -805,6 +808,8 @@ impl Ui {
         self.pending.set(true);
         let shared = self.shared.clone();
         let hwnd = self.hwnd.0 as isize;
+        let (dial_host, dial_port) = crate::dial_addr(&req, self.tunnel.as_ref());
+        params.wan = self.tunnel.is_some();
         let _ = std::thread::Builder::new().name("connect".into()).spawn(move || {
             let mut result = Err(String::from("cancelled"));
             for i in 0..tries {
@@ -814,7 +819,7 @@ impl Ui {
                 if shared.quit.load(Relaxed) {
                     break;
                 }
-                match super::connect(&req.addr, req.port, &params) {
+                match super::connect(&dial_host, dial_port, &params) {
                     Ok(c) => {
                         result = Ok(c);
                         break;
@@ -1876,6 +1881,15 @@ impl Ui {
     }
 
     fn host_name(&self) -> String {
+        if let Some(tunnel) = &self.tunnel {
+            use uulan_core::target::ConnPath;
+            let path = match tunnel.path() {
+                Some(ConnPath::Direct(_)) => "P2P 直连",
+                Some(ConnPath::Relay(_)) => "中继 Relay",
+                None => "P2P",
+            };
+            return format!("{} · {path}", self.req.borrow().addr);
+        }
         match self.conn.borrow().as_ref() {
             Some(c) => c.info.host_name.clone(),
             None => self.req.borrow().addr.clone(),

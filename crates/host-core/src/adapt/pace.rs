@@ -12,6 +12,7 @@ pub const MAX_MBPS: u32 = 900;
 
 #[derive(Debug)]
 pub struct PaceController {
+    min_mbps: u32,
     max_mbps: u32,
     mbps: u32,
     clean_secs: u32,
@@ -22,17 +23,20 @@ pub struct PaceController {
 
 impl Default for PaceController {
     fn default() -> Self {
-        Self::new(MAX_MBPS)
+        Self::new(MAX_MBPS, false)
     }
 }
 
 impl PaceController {
     /// `max_mbps`: upper bound (a host option can lower it, and the starting rate with it).
-    pub fn new(max_mbps: u32) -> Self {
-        let max_mbps = max_mbps.max(MIN_MBPS);
+    pub fn new(max_mbps: u32, wan_mode: bool) -> Self {
+        let min_mbps = if wan_mode { 4 } else { MIN_MBPS };
+        let start = if wan_mode { 25 } else { DEFAULT_PACE_MBPS as u32 };
+        let max_mbps = max_mbps.max(min_mbps);
         PaceController {
+            min_mbps,
             max_mbps,
-            mbps: (DEFAULT_PACE_MBPS as u32).min(max_mbps),
+            mbps: start.min(max_mbps),
             clean_secs: 0,
             hold_until_us: 0,
             probe_hold_until_us: 0,
@@ -46,7 +50,7 @@ impl PaceController {
 
     /// Pacing can't help with the current loss: the bitrate controller may act on it.
     pub fn bitrate_may_cut(&self, now_us: u64) -> bool {
-        self.mbps <= MIN_MBPS || now_us < self.random_loss_until_us
+        self.mbps <= self.min_mbps || now_us < self.random_loss_until_us
     }
 
     /// Returns the new rate when it changed.
@@ -70,7 +74,7 @@ impl PaceController {
             if now_us < self.hold_until_us {
                 return None;
             }
-            let new = (self.mbps * 7 / 10).max(MIN_MBPS);
+            let new = (self.mbps * 7 / 10).max(self.min_mbps);
             if new == self.mbps {
                 return None;
             }
@@ -88,7 +92,7 @@ impl PaceController {
             return None;
         }
         self.clean_secs = 0;
-        self.mbps = (self.mbps * 115 / 100).min(self.max_mbps);
+        self.mbps = (self.mbps * 115 / 100).max(self.mbps + 1).min(self.max_mbps);
         Some(self.mbps)
     }
 }
@@ -127,8 +131,23 @@ mod tests {
     }
 
     #[test]
+    fn wan_pacing_reaches_floor_and_recovers() {
+        let mut p = PaceController::new(MAX_MBPS, true);
+        assert_eq!(p.mbps(), 25);
+        for t in 1..10 {
+            p.tick(2000, 100, 1000, 100, true, t * 2_000_000);
+        }
+        assert_eq!(p.mbps(), 4);
+        assert!(p.bitrate_may_cut(20_000_000));
+        for t in 40..43 {
+            p.tick(2000, 0, 1000, 0, true, t * 1_000_000);
+        }
+        assert_eq!(p.mbps(), 5);
+    }
+
+    #[test]
     fn needs_fresh_big_traffic() {
-        let mut p = PaceController::new(600);
+        let mut p = PaceController::new(600, false);
         assert_eq!(p.mbps(), 600);
         assert_eq!(p.tick(2000, 100, 100, 100, true, 1), None);
         assert_eq!(p.tick(2000, 100, 1000, 100, false, 1), None);

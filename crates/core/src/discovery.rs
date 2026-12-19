@@ -344,6 +344,7 @@ fn request() -> Vec<u8> {
 
 /// Asks one host directly (unicast) for its name and displays.
 pub fn probe(host: &str, port: u16, wait: Duration) -> Option<Found> {
+    if !crate::target::Target::is_lan(host) { return None; }
     use std::net::ToSocketAddrs;
     let ip = match (host, port + 2).to_socket_addrs().ok()?.find(|a| a.is_ipv4())? {
         SocketAddr::V4(a) => *a.ip(),
@@ -447,7 +448,7 @@ fn search(
             } else {
                 sweep_dests.push(addr);
             }
-        } else {
+        } else if crate::target::Target::is_lan(host) {
             hostnames.push((host, p));
         }
     }

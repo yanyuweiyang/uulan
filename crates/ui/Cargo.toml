@@ -10,12 +10,14 @@ description = "uulan main window, settings and tray (GPUI) for Windows"
 [dependencies]
 uulan-core = { path = "../core" }
 anyhow = "1"
+qrcode = { version = "0.14", default-features = false }
 # 导出日志: local time for the file name, and the zip (both already in the tree through GPUI).
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1"
 flate2 = "1"
 futures = "0.3"
 gpui-kit = "=0.12.0"
+gpui-fast = "=0.1.20"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.28", default-features = false }

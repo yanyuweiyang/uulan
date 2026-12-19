@@ -92,6 +92,12 @@ impl HostSession for FakeSession {
                 data[..4].copy_from_slice(&id.to_le_bytes());
                 let t = net::now_us();
                 out.send_frame(data, key, t, t, id);
+                if spec.audio {
+                    let pcm = std::array::from_fn::<_, { uulan_core::audio_codec::SAMPLES }, _>(
+                        |i| (((i / 2) as f32 * 0.1).sin() * 12000.0) as i16,
+                    );
+                    out.send_audio(&pcm, 2, 48_000, t);
+                }
                 v2.encoded.fetch_add(1, Relaxed);
                 std::thread::sleep(Duration::from_millis(1000 / v2.fps.load(Relaxed).max(1) as u64));
             }
@@ -202,6 +208,7 @@ impl Privacy for FakePrivacy {
 
 fn params(password: &str) -> Params {
     Params {
+        wan: false,
         width: 0,
         height: 0,
         fps: 60,
@@ -353,4 +360,24 @@ fn region_updates_and_full_chroma_are_agreed_on_together() {
             assert_eq!((i.hevc, i.regions, i.dual_atlas, i.chroma_444), (true, granted, granted, chroma_444), "{caps} {regions}");
         }
     }
+}
+
+#[test]
+fn wan_session_starts_at_wan_rates_and_reassembles_video() {
+    let host = Arc::new(FakeHost { caps: CAP_WAN_MODE | CAP_OPUS_AUDIO, ..Default::default() });
+    let opts = Options { port: 0, discovery: false, ..Default::default() };
+    let server = Server::start(host, opts).unwrap();
+    let p = Params { wan: true, audio: true, ..params("") };
+    let client = net::connect("127.0.0.1", server.port(), &p).unwrap();
+    assert_eq!(client.info.bitrate_kbps, 12_000);
+    assert_eq!(server.udp.pace_mbps(), 25);
+    client.signal_video_ready();
+    let frame = client.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(frame.data.len(), 3000 + (frame.id as usize % 7) * 1000);
+    assert!(frame.data[4..].iter().all(|&b| b == (frame.id % 251) as u8));
+    wait_for("WAN audio", || client.audio.queued_ms() >= 20);
+    let mut pcm = [0; uulan_core::audio_codec::SAMPLES * 4];
+    assert!(client.audio.pop(&mut pcm, 0) > 0);
+    assert!(pcm.iter().any(|sample| sample.unsigned_abs() > 500));
+    server.disconnect();
 }

@@ -85,6 +85,16 @@ pub struct PermissionWarning {
 
 /// The platform's host ("允许被控").
 pub trait HostBackend: Send + Sync {
+    fn p2p_status(&self) -> uulan_core::target::P2pStatus { Default::default() }
+
+    fn set_p2p_config(&self, _cfg: &mut uulan_core::config::HostConfig) -> Result<(), String> {
+        Err("当前平台暂不支持 P2P".into())
+    }
+
+    fn reset_p2p_key(&self, _cfg: &mut uulan_core::config::HostConfig) -> Result<(), String> {
+        Err("当前平台暂不支持 P2P".into())
+    }
+
     /// Starts listening. `on_status` receives the current viewer ("ip · size · display") or None,
     /// from any thread.
     fn start(&self, port: u16, password: &str, on_status: Box<dyn Fn(Option<String>) + Send + Sync>) -> anyhow::Result<()>;

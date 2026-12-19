@@ -177,6 +177,13 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
         print!("{USAGE}");
         return Ok(None);
     };
+    let target = uulan_core::target::Target::parse(&host, port).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let (host, port, uri_password) = match target {
+        uulan_core::target::Target::Lan { host, port } => (host, port, None),
+        uulan_core::target::Target::P2p { endpoint_id, password } => (format!("p2p:{endpoint_id}"), port, password),
+        uulan_core::target::Target::ShortId(_) => bail!("Short IDs require an ID resolver"),
+    };
+    let password = password.or(uri_password);
     let saved = cfg.host(&host, port);
     let password = match password.or_else(|| saved.map(|h| h.password.clone()).filter(|p| !p.is_empty())) {
         Some(p) => p,
@@ -197,6 +204,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
     }
     Ok(Some(Cli {
         req: SessionRequest {
+            wan: host.starts_with("p2p:"),
             addr: host,
             port,
             password,
@@ -447,6 +455,19 @@ fn fail(msg: &str) -> ! {
     std::process::exit(1);
 }
 
+fn viewer_tunnel(req: &SessionRequest) -> Result<Option<uulan_p2p::P2pViewerTunnel>> {
+    let Some(id) = req.addr.strip_prefix("p2p:") else { return Ok(None) };
+    let relays = Config::load().host.p2p_relay_urls;
+    Ok(Some(uulan_p2p::P2pViewerTunnel::connect(id, &relays)?))
+}
+
+fn dial_addr(req: &SessionRequest, tunnel: Option<&uulan_p2p::P2pViewerTunnel>) -> (String, u16) {
+    match tunnel {
+        Some(tunnel) => ("127.0.0.1".into(), tunnel.tcp_addr().port()),
+        None => (req.addr.clone(), req.port),
+    }
+}
+
 fn run_cli(cli: Cli) -> Result<()> {
     let mut cli = cli;
     cli.req.resolve_native();
@@ -455,7 +476,10 @@ fn run_cli(cli: Cli) -> Result<()> {
         let mut p = r.params(false);
         // Takes region packets to count (and dump) them; nothing is shown.
         p.regions = r.settings.hevc_regions && p.hevc;
-        let client = net::connect(&r.addr, r.port, &p)?;
+        let tunnel = viewer_tunnel(r)?;
+        let (host, port) = dial_addr(r, tunnel.as_ref());
+        p.wan = tunnel.is_some();
+        let client = net::connect(&host, port, &p)?;
         client.signal_video_ready();
         let i = &client.info;
         eprintln!(

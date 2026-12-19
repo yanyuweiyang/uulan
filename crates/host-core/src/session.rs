@@ -13,7 +13,8 @@ use crate::stream::{effective_kbps, hidden_kbps, Geometry, RegionRates};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
 use serde_json::json;
-use crate::udp::{Handlers, Udp};
+use crate::udp::{Handlers, PacketSize, Udp};
+use uulan_core::audio_codec;
 use crate::{log, reason};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -32,13 +33,14 @@ const TICK: Duration = Duration::from_millis(500);
 /// Where encoded frames and audio go: the session's UDP peer.
 #[derive(Clone)]
 pub struct FrameOut {
+    opus: Option<Arc<Mutex<audio_codec::Encoder>>>,
     udp: Arc<Udp>,
     token: u32,
 }
 
 impl FrameOut {
     pub fn new(udp: Arc<Udp>, token: u32) -> Self {
-        FrameOut { udp, token }
+        FrameOut { udp, token, opus: None }
     }
 
     /// One access unit. `capture_us`/`encode_done_us`: `uulan_core::net::now_us` time (0: unknown).
@@ -54,6 +56,17 @@ impl FrameOut {
 
     /// Interleaved s16 PCM.
     pub fn send_audio(&self, pcm: &[i16], channels: u8, rate: u32, capture_us: u64) {
+        if let Some(encoder) = &self.opus {
+            if channels == 2 && rate == 48_000 {
+                if let Ok(frame) = pcm.try_into() {
+                    let mut packet = [0; TINY_PAYLOAD];
+                    if let Ok(len) = encoder.lock().unwrap().encode(frame, &mut packet) {
+                        self.udp.send_opus(&packet[..len], capture_us, self.token);
+                        return;
+                    }
+                }
+            }
+        }
         self.udp.send_audio(pcm, channels, rate, capture_us, self.token);
     }
 
@@ -507,9 +520,9 @@ impl Session {
             }
             T_REQUEST_KEYFRAME => self.link.request_keyframe(),
             T_SMALL_PACKETS => {
-                let on = r.u8() == Some(1);
-                log(format!("viewer asked for {} video packets", if on { "small" } else { "full-size" }));
-                self.udp.set_small_packets(self.link.token, on);
+                let Some(size) = r.u8().and_then(PacketSize::from_mode) else { return };
+                if self.ext_flags & CAP_WAN_MODE != 0 && size != PacketSize::Tiny { return; }
+                self.udp.set_packet_size(self.link.token, size);
                 self.link.request_keyframe();
             }
             T_VIEWPORT => {
@@ -701,9 +714,9 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             return refuse(&mut rd, 3, &reason::bad_hello(who));
         }
     };
-    if !server.password_matches(&hello.password) {
-        log(format!("wrong password from {ip}"));
-        return refuse(&mut rd, 1, "");
+    if let Err(status) = server.authenticate(ip, &hello.password) {
+        let why = if status == 3 { "尝试次数过多，请稍后重试" } else { "" };
+        return refuse(&mut rd, status, why);
     }
     // A viewer whose network died must not hold the send lock (and so the disconnect) for long.
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -719,6 +732,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
     let token = random_token();
     let ext_flags = hello.ext_flags & host.caps();
+    let wan_mode = ext_flags & CAP_WAN_MODE != 0;
     let link = SessionLink::new(stream, token);
     link.ext_flags.store(ext_flags, Relaxed);
     let session = Arc::new(Session {
@@ -797,6 +811,11 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         );
     }
 
+    let pace = PaceController::new(server.opts.pace_max_mbps, wan_mode);
+    if wan_mode {
+        server.udp.set_packet_size(token, PacketSize::Tiny);
+        server.udp.set_pace_mbps(pace.mbps() as u64);
+    }
     let req_fps = hello.fps;
     let stream = hello.grant_stream(host.caps());
     let spec = VideoSpec {
@@ -808,12 +827,19 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {
-            let c = AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, 0);
+            let c = AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, 0, wan_mode);
             (c.fps(), effective_kbps(c.kbps(), base, size))
         }),
         motion,
     };
-    let video = match platform.start_video(spec, FrameOut::new(server.udp.clone(), token)) {
+    let mut out = FrameOut::new(server.udp.clone(), token);
+    if spec.audio && wan_mode && ext_flags & CAP_OPUS_AUDIO != 0 {
+        match audio_codec::Encoder::new() {
+            Ok(enc) => out.opus = Some(Arc::new(Mutex::new(enc))),
+            Err(err) => log(format!("Opus initialization failed: {err}")),
+        }
+    }
+    let video = match platform.start_video(spec, out.clone()) {
         Ok(v) => v,
         Err(e) => {
             log(format!("failed to start: {e:#}"));
@@ -835,7 +861,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     if info.chroma_444 {
         granted |= F_CHROMA_444;
     }
-    let ctrl = AdaptiveController::new(info.base.0, info.base.1, req_fps, fps, kbps, now_us());
+    let ctrl = AdaptiveController::new(info.base.0, info.base.1, req_fps, fps, kbps, now_us(), wan_mode);
     let (display_id, display_name) = platform.display();
     let ack = HelloAck {
         token,
@@ -913,7 +939,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         }
     }
     if granted & F_AUDIO != 0 {
-        *session.audio.lock().unwrap() = platform.start_audio(FrameOut::new(server.udp.clone(), token));
+        *session.audio.lock().unwrap() = platform.start_audio(out);
     }
     if granted & F_CLIPBOARD != 0 {
         *session.clipboard.lock().unwrap() = platform.start_clipboard(granted & F_FILE_CLIP != 0);
@@ -925,8 +951,8 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             session: session.clone(),
             video,
             regions: RegionRates::new(ctrl.fps()),
-            adapt: Adaptation::new(ctrl, PaceController::new(server.opts.pace_max_mbps), telemetry),
-            fec: FecController::default(),
+            adapt: Adaptation::new(ctrl, pace, telemetry),
+            fec: FecController::new(wan_mode),
             geometry,
             hidden: false,
             resize_due: false,

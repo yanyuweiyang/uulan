@@ -6,11 +6,15 @@ pub const MAX_PAYLOAD: usize = 1376;
 /// Video bytes per fragment once the viewer asked for small packets (T_SMALL_PACKETS): 1200 bytes
 /// of UDP payload, which fits a path with an MTU of 1280.
 pub const SMALL_PAYLOAD: usize = 1176;
+/// Video bytes per fragment in WAN mode.
+pub const TINY_PAYLOAD: usize = 1024;
 /// U_VIDEO flags: the frame is a keyframe; its fragments carry SMALL_PAYLOAD bytes each; it is
 /// a region packet (`regions`: HEVC 局部更新, only once granted in HelloAck).
 pub const VIDEO_F_KEY: u8 = 1 << 0;
 pub const VIDEO_F_SMALL: u8 = 1 << 1;
 pub const VIDEO_F_REGION: u8 = 1 << 2;
+pub const VIDEO_F_TINY: u8 = 1 << 3;
+pub const AUDIO_F_OPUS: u8 = 1 << 0;
 
 // TCP
 pub const T_HELLO: u8 = 0x01;
@@ -77,7 +81,7 @@ pub const PRIVACY_IMAGE_CHUNK: usize = 256 * 1024;
 /// host falls back from 4:4:4 to 4:2:0. Older viewers ignore it.
 pub const T_CHROMA: u8 = 0x26;
 /// Client -> host: u8 1 = send video in small packets (SMALL_PAYLOAD, VIDEO_F_SMALL) from the next
-/// frame on, 0 = full-size ones again. The viewer asks when full-size packets never get through but
+/// frame on, 2 = tiny packets (TINY_PAYLOAD, VIDEO_F_TINY), 0 = full-size ones again. The viewer asks when full-size packets never get through but
 /// small ones do (a VPN or tunnel with a small MTU that drops them without a word). Older hosts
 /// ignore it.
 pub const T_SMALL_PACKETS: u8 = 0x27;
@@ -286,6 +290,8 @@ pub const CAP_CLIP_RICH: u32 = 1 << 18;
 pub const CAP_FILE_MGMT: u32 = 1 << 19;
 pub const CAP_HOST_HUD: u32 = 1 << 20;
 pub const CAP_FEC: u32 = 1 << 21;
+pub const CAP_OPUS_AUDIO: u32 = 1 << 22;
+pub const CAP_WAN_MODE: u32 = 1 << 23;
 pub const EXT_CAPS_VIEWER: u32 =
     CAP_ALL_DISPLAYS | CAP_POWER_CTL | CAP_CLIP_RICH | CAP_FILE_MGMT | CAP_HOST_HUD | CAP_FEC;
 

@@ -22,6 +22,8 @@ pub fn now_us() -> u64 {
 
 #[derive(Clone, Debug)]
 pub struct Params {
+    /// Use WAN transport limits and advertise WAN-only extensions.
+    pub wan: bool,
     /// 0x0 = the display's native resolution.
     pub width: u16,
     pub height: u16,
@@ -173,6 +175,10 @@ impl AudioQueue {
     }
 
     fn push(&self, seq: u32, rate: u32, channels: u16, pcm: &[u8]) {
+        self.push_samples(seq, rate, channels, false, pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+    }
+
+    fn push_samples(&self, seq: u32, rate: u32, channels: u16, ordered: bool, samples: impl IntoIterator<Item = i16>) {
         let mut i = self.inner.lock().unwrap();
         if i.rate != rate || i.channels != channels {
             i.samples.clear();
@@ -180,14 +186,14 @@ impl AudioQueue {
             i.channels = channels;
         } else if i.last_seq != 0 && seq != i.last_seq.wrapping_add(1) {
             let gap = seq.wrapping_sub(i.last_seq).wrapping_sub(1);
-            if gap < 1000 {
+            if ordered || gap < 1000 {
                 self.lost.fetch_add(gap as u64, Relaxed);
             } else {
                 return; // late duplicate / reordered packet
             }
         }
         i.last_seq = seq;
-        i.samples.extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        i.samples.extend(samples);
         // Never let latency build up: keep at most ~120 ms queued.
         let max = (rate as usize * channels as usize) * 120 / 1000;
         let len = i.samples.len();
@@ -992,7 +998,8 @@ fn hello(p: &Params) -> Vec<u8> {
     };
     // Fixed positional trailers so older v1.0.0 hosts read viewport/screen/stream normally and
     // ignore the trailing ext_flags u32.
-    w.u16(vw).u16(vh).u16(sw).u16(sh).u16(scale).u32(stream_flags).u32(EXT_CAPS_VIEWER);
+    let ext = EXT_CAPS_VIEWER | if p.wan { CAP_OPUS_AUDIO | CAP_WAN_MODE } else { 0 };
+    w.u16(vw).u16(vh).u16(sw).u16(sh).u16(scale).u32(stream_flags).u32(ext);
     w.0
 }
 
@@ -1184,9 +1191,14 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     }
 
     let (mut rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop, notices);
+    rx.wan = p.wan;
+    let opus_caps = CAP_OPUS_AUDIO | CAP_WAN_MODE;
+    if p.wan && info.audio && info.caps & opus_caps == opus_caps {
+        rx.opus = Some(Box::new(crate::audio_codec::Decoder::new().map_err(anyhow::Error::msg)?));
+    }
     rx.regions = info.regions;
     rx.tcp_shutdown = Some(tcp_shutdown);
-    if std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()) {
+    if !p.wan && (std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip())) {
         rx.ask_small_packets(now_us());
     }
     let frame_sink = rx.sink_slot.clone();
@@ -1474,6 +1486,9 @@ impl Asm {
 }
 
 struct UdpRx {
+    wan: bool,
+    opus: Option<Box<crate::audio_codec::Decoder>>,
+    opus_seq: Option<u32>,
     /// Region packets were granted: others are dropped.
     regions: bool,
     sock: UdpSocket,
@@ -1540,6 +1555,16 @@ struct UdpRx {
 
 const ALIVE_GAP_US: u64 = 2000;
 
+fn video_payload_size(flags: u8) -> usize {
+    if flags & VIDEO_F_TINY != 0 {
+        TINY_PAYLOAD
+    } else if flags & VIDEO_F_SMALL != 0 {
+        SMALL_PAYLOAD
+    } else {
+        MAX_PAYLOAD
+    }
+}
+
 impl UdpRx {
     /// The receive side of a session (`run` it on a thread of its own) and where its frames go
     /// unless a FrameSink is set.
@@ -1555,6 +1580,9 @@ impl UdpRx {
     ) -> (Self, Receiver<Frame>) {
         let (tx, frames) = channel();
         let rx = UdpRx {
+            wan: false,
+            opus: None,
+            opus_seq: None,
             regions: false,
             sock,
             host,
@@ -1607,12 +1635,12 @@ impl UdpRx {
         if self.last_rx_us == 0 {
             now
         } else {
-            self.alive_at_rx + now.saturating_sub(self.last_rx_us).min(ALIVE_GAP_US)
+            self.alive_at_rx + now.saturating_sub(self.last_rx_us).min(if self.wan { 100_000 } else { ALIVE_GAP_US })
         }
     }
 
     fn note_repair(&mut self, d: u64) {
-        let d = d.min(100_000);
+        let d = d.min(if self.wan { 400_000 } else { 100_000 });
         // Peak-hold with a slow decay: one quick repair must not undo a slow one.
         self.repair_us = d.max(self.repair_us - self.repair_us / 16);
     }
@@ -1656,6 +1684,16 @@ impl UdpRx {
             crumb("the host doesn't know small packets");
             let _ = self.notices.send(Event::Notice(SMALL_PACKETS_UNSUPPORTED.into()));
         }
+    }
+
+    fn send_nack(&self, id: u32, missing: &[u16]) {
+        let mut w = Writer::with_capacity(16 + missing.len() * 2);
+        w.udp_header(U_NACK, 0, self.token).u32(id).u16(missing.len() as u16);
+        for &i in missing {
+            w.u16(i);
+        }
+        self.send(&w.0);
+        self.stats.record_nack_sent();
     }
 
     fn send_hello(&mut self, now: u64) {
@@ -1851,6 +1889,12 @@ impl UdpRx {
                     return;
                 };
                 let pcm = r.rest();
+                if flags & AUDIO_F_OPUS != 0 {
+                    if rate == 48_000 && ch == 2 && frames as usize == crate::audio_codec::FRAMES && !pcm.is_empty() {
+                        self.decode_opus(seq, pcm);
+                    }
+                    return;
+                }
                 if ch == 0 || pcm.len() != frames as usize * ch as usize * 2 {
                     return;
                 }
@@ -1874,19 +1918,48 @@ impl UdpRx {
         }
     }
 
+    fn decode_opus(&mut self, seq: u32, packet: &[u8]) {
+        let Some(decoder) = &mut self.opus else { return };
+        let mut samples = [0; crate::audio_codec::SAMPLES];
+        if let Some(last) = self.opus_seq {
+            let distance = seq.wrapping_sub(last) as i32;
+            if distance <= 0 {
+                return;
+            }
+            // Fill short gaps only. Replaying a long outage would add stale audio.
+            let gap = (distance - 1) as u32;
+            if gap <= 8 {
+                for i in 1..=gap {
+                    if decoder.decode(&[], &mut samples).is_ok() {
+                        self.audio.push_samples(last.wrapping_add(i), 48_000, 2, true, samples);
+                        self.opus_seq = Some(last.wrapping_add(i));
+                        self.audio.lost.fetch_add(1, Relaxed);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if decoder.decode(packet, &mut samples).is_ok() {
+            self.audio.push_samples(seq, 48_000, 2, true, samples);
+            self.opus_seq = Some(seq);
+        }
+    }
+
     fn on_video(&mut self, fid: u32, idx: u16, count: u16, flags: u8, cap: u64, payload: &[u8]) {
         let key = flags & VIDEO_F_KEY != 0;
-        let small = flags & VIDEO_F_SMALL != 0;
         let region = flags & VIDEO_F_REGION != 0;
-        let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        let unit = video_payload_size(flags);
         if count == 0 || idx >= count || payload.len() > unit || (region && (key || !self.regions)) {
             return;
         }
-        if small {
+        if unit == TINY_PAYLOAD {
+            self.small_seen = true;
+        } else if unit == SMALL_PAYLOAD {
             if !self.small_seen {
                 self.small_seen = true;
                 let mut hosts = SMALL_PACKET_HOSTS.lock().unwrap();
-                if !hosts.contains(&self.host.ip()) {
+                if !self.host.ip().is_loopback() && !hosts.contains(&self.host.ip()) {
                     hosts.push(self.host.ip());
                 }
             }
@@ -1961,12 +2034,11 @@ impl UdpRx {
         payload: &[u8],
     ) {
         let key = flags & VIDEO_F_KEY != 0;
-        let small = flags & VIDEO_F_SMALL != 0;
         let region = flags & VIDEO_F_REGION != 0;
         if region && !self.regions {
             return;
         }
-        let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        let unit = video_payload_size(flags);
         if count < 2
             || group_size < 2
             || group_size > 16
@@ -1976,6 +2048,7 @@ impl UdpRx {
         {
             return;
         }
+        self.small_seen |= unit == TINY_PAYLOAD;
         if let Some(n) = self.next {
             if fid < n {
                 return;
@@ -2125,13 +2198,14 @@ impl UdpRx {
         if self.hello_sent_us != 0 {
             let ref_us = self.last_rx_us.max(self.hello_sent_us);
             let silent_us = now.saturating_sub(ref_us);
-            if silent_us >= UDP_SILENCE_TIMEOUT_US {
+            let timeout = if self.wan { 12_000_000 } else { UDP_SILENCE_TIMEOUT_US };
+            if silent_us >= timeout {
                 crumb(&format!(
                     "udp-rx: no UDP packets from host for {} ms; disconnecting",
                     silent_us / 1000
                 ));
                 if !self.stop.swap(true, Relaxed) {
-                    let _ = self.notices.send(Event::Disconnected("网络传输中断（超过 6 秒未收到画面与心跳）".into()));
+                    let _ = self.notices.send(Event::Disconnected(format!("网络传输中断（超过 {} 秒未收到画面与心跳）", timeout / 1_000_000)));
                 }
                 if let Some(t) = &self.tcp_shutdown {
                     let _ = t.shutdown(std::net::Shutdown::Both);
@@ -2162,9 +2236,9 @@ impl UdpRx {
                 // Recover both partial startup video and static-screen startup where heartbeat
                 // reports max_seen > 0 while first_video_us is still 0.
                 let stall = if self.first_video_us != 0 {
-                    now.saturating_sub(self.first_video_us) > 200_000
+                    now.saturating_sub(self.first_video_us) > if self.wan { (4 * self.rtt_us).max(200_000) } else { 200_000 }
                 } else {
-                    self.max_seen > 0 && now.saturating_sub(self.first_activity_us) > 50_000
+                    self.max_seen > 0 && now.saturating_sub(self.first_activity_us) > if self.wan { (2 * self.rtt_us).max(50_000) } else { 50_000 }
                 };
                 if stall {
                     self.input.request_keyframe_throttled();
@@ -2181,7 +2255,7 @@ impl UdpRx {
         // and made the loss look like 50-80 %. Retries and stalls count link-alive time.
         let alive = self.alive_now(now);
         let rtt = self.rtt_us.max(1000);
-        let retry = (2 * rtt).max(4000).max(self.repair_us * 3 / 2).min(60_000);
+        let retry = (2 * rtt).max(4000).max(self.repair_us * 3 / 2).min(if self.wan { 400_000 } else { 60_000 });
         let tail_stall = (2 * rtt).max(3000);
         let max_seen = self.max_seen;
         let mut nacks: Vec<(u32, Vec<u16>)> = Vec::new();
@@ -2247,15 +2321,17 @@ impl UdpRx {
         if !nacks.is_empty() && big_lost {
             self.note_big_lost(now);
         }
-        self.check_packet_size(now);
+        if !self.wan {
+            self.check_packet_size(now);
+        }
         for (id, missing) in nacks {
-            let mut w = Writer::with_capacity(16 + missing.len() * 2);
-            w.udp_header(U_NACK, 0, self.token).u32(id).u16(missing.len() as u16);
-            for i in &missing {
-                w.u16(*i);
+            if self.wan && missing.len() > 480 {
+                for chunk in missing.chunks(480) {
+                    self.send_nack(id, chunk);
+                }
+            } else {
+                self.send_nack(id, &missing);
             }
-            self.send(&w.0);
-            self.stats.record_nack_sent();
         }
 
         // Give up on the head-of-line frame only when it stops making progress (20-35 ms for
@@ -2264,7 +2340,11 @@ impl UdpRx {
         if let Some(next) = self.next {
             if let Some(a) = self.frames.get(&next) {
                 let is_key_or_large = a.key || a.count > 80;
-                let base = if is_key_or_large {
+                let base = if self.wan && is_key_or_large {
+                    (4 * rtt + 30_000).clamp(80_000, 500_000)
+                } else if self.wan {
+                    (3 * rtt + 15_000).clamp(40_000, 350_000)
+                } else if is_key_or_large {
                     (4 * rtt + 30_000).clamp(40_000, 60_000)
                 } else {
                     (3 * rtt + 15_000).clamp(20_000, 35_000)
@@ -2273,7 +2353,7 @@ impl UdpRx {
                 // count only time the link was alive (a radio off-channel is not a lost frame).
                 let stall_timeout = base.max(2 * retry + rtt);
                 let stalled = alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) > stall_timeout;
-                let too_old = now.saturating_sub(a.first_seen) > 400_000;
+                let too_old = now.saturating_sub(a.first_seen) > if self.wan { (6 * rtt).max(400_000) } else { 400_000 };
                 if !a.complete() && (stalled || too_old) {
                     if let Some(mut dropped) = self.frames.remove(&next) {
                         dropped.count_remaining_missing(&self.stats);
@@ -2614,6 +2694,7 @@ mod tests {
 
     fn test_params() -> Params {
         Params {
+            wan: false,
             width: 2560,
             height: 1440,
             fps: 120,
@@ -2630,6 +2711,55 @@ mod tests {
             screen: None,
             regions: false,
         }
+    }
+
+    #[test]
+    fn hello_advertises_wan_extensions() {
+        let mut params = test_params();
+        params.wan = true;
+        let bytes = hello(&params);
+        let ext = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap());
+        assert_eq!(ext, EXT_CAPS_VIEWER | CAP_WAN_MODE | CAP_OPUS_AUDIO);
+    }
+
+    #[test]
+    fn wan_splits_nacks_and_keeps_high_rtt_frame() {
+        let (mut rx, host, _) = streaming();
+        rx.wan = true;
+        rx.rtt_us = 100_000;
+        rx.handle(&video(2, 0, 601, false));
+        rx.sent_through = 2;
+        let first = rx.frames[&2].first_seen;
+        rx.tick(first + 5_000);
+        let requests = nacks(&host);
+        assert!(requests.iter().all(|(id, items)| *id == 2 && items.len() <= 480));
+        assert_eq!(requests.into_iter().flat_map(|(_, items)| items).collect::<Vec<_>>(), (1..601).collect::<Vec<_>>());
+        rx.tick(first + 410_000);
+        assert!(rx.frames.contains_key(&2));
+        rx.tick(first + 610_000);
+        assert!(!rx.frames.contains_key(&2));
+    }
+
+    #[test]
+    fn wan_audio_decodes_and_conceals_a_lost_packet() {
+        use crate::audio_codec::{Decoder, Encoder, FRAMES, SAMPLES};
+        let (mut rx, _, _) = receiver();
+        rx.opus = Some(Box::new(Decoder::new().unwrap()));
+        let mut encoder = Encoder::new().unwrap();
+        let samples = std::array::from_fn::<_, SAMPLES, _>(|i| ((i / 2) as f32 * 0.1).sin().mul_add(12000., 0.) as i16);
+        let mut payload = [0; 1024];
+        for seq in 1..=4 {
+            let n = encoder.encode(&samples, &mut payload).unwrap();
+            if seq == 3 { continue; }
+            let mut w = Writer::with_capacity(32 + n);
+            w.udp_header(U_AUDIO, AUDIO_F_OPUS, TOKEN).u32(seq).u64(0).u32(48_000).u8(2).u16(FRAMES as u16).bytes(&payload[..n]);
+            rx.handle(&w.0);
+        }
+        assert_eq!(rx.audio.lost.load(Relaxed), 1);
+        assert_eq!(rx.audio.queued_ms(), 20);
+        let mut out = [0; SAMPLES * 4];
+        assert_eq!(rx.audio.pop(&mut out, 0), out.len());
+        assert!(out.iter().any(|s| s.unsigned_abs() > 500));
     }
 
     #[test]
@@ -2783,8 +2913,14 @@ mod tests {
 
     #[test]
     fn fec_recovers_missing_middle_and_last_fragments_without_nack() {
+        for (unit, flags) in [(MAX_PAYLOAD, VIDEO_F_KEY), (TINY_PAYLOAD, VIDEO_F_KEY | VIDEO_F_TINY)] {
+            check_fec_recovery(unit, flags);
+        }
+    }
+
+    fn check_fec_recovery(unit: usize, flags: u8) {
         let (mut rx, _host, frames) = receiver();
-        let unit = MAX_PAYLOAD;
+
         let total = unit * 4 + 321;
         let orig: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
         let frags: Vec<&[u8]> = orig.chunks(unit).collect();
@@ -2818,7 +2954,7 @@ mod tests {
 
         for idx in [0usize, 2, 3] {
             let mut w = Writer::with_capacity(24 + frags[idx].len());
-            w.udp_header(U_VIDEO, VIDEO_F_KEY, TOKEN)
+            w.udp_header(U_VIDEO, flags, TOKEN)
                 .u32(1)
                 .u16(idx as u16)
                 .u16(5)
@@ -2828,13 +2964,14 @@ mod tests {
         }
         assert!(frames.try_recv().is_err());
 
-        rx.handle(&build_fec(0, 3, VIDEO_F_KEY));
-        rx.handle(&build_fec(3, 2, VIDEO_F_KEY));
+        rx.handle(&build_fec(0, 3, flags));
+        rx.handle(&build_fec(3, 2, flags));
         let got = frames.try_recv().expect("frame should be recovered and delivered");
         assert_eq!(got.data, orig);
         assert!(!got.region);
         assert_eq!(rx.stats.fec_recovered.load(Relaxed), 2);
         assert_eq!(rx.stats.nacks.load(Relaxed), 0);
+        assert_eq!(rx.small_seen, unit == TINY_PAYLOAD);
     }
 
     #[test]

@@ -769,7 +769,13 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         params.regions = false;
     }
     log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
-    let client = match connect(&req.addr, req.port, &params) {
+    let tunnel = match crate::viewer_tunnel(&req) {
+        Ok(tunnel) => tunnel,
+        Err(e) => { end.error = Some(format!("{e:#}")); return end; }
+    };
+    let (dial_host, dial_port) = crate::dial_addr(&req, tunnel.as_ref());
+    params.wan = tunnel.is_some();
+    let client = match connect(&dial_host, dial_port, &params) {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("{e:#}");
@@ -786,7 +792,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     end.displays = client.info.displays.clone();
     end.host_os = Some(client.info.host_os);
     end.display_id = client.info.display_id;
-    match session(req, ctl.clone(), client) {
+    match session(req, ctl.clone(), client, tunnel) {
         Ok(out) => {
             end.settings = out.settings;
             end.display_id = out.display_id;
@@ -828,7 +834,7 @@ fn decoder_error(e: anyhow::Error, hevc: bool) -> anyhow::Error {
     ))
 }
 
-fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<window::Outcome> {
+fn session(req: SessionRequest, ctl: SessionCtl, client: Client, tunnel: Option<uulan_p2p::P2pViewerTunnel>) -> Result<window::Outcome> {
     unsafe {
         SESSION_TID.store(GetCurrentThreadId(), Relaxed);
     }
@@ -855,7 +861,8 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
     });
     let (stream_tx, stream_rx) = channel::<Stream>();
     log_crumb("window_create_start");
-    let ui = window::create(window::Config { req, ctl: ctl.clone(), shared: shared.clone(), streams: stream_tx }, client)?;
+    let wan = tunnel.is_some();
+    let ui = window::create(window::Config { tunnel, req, ctl: ctl.clone(), shared: shared.clone(), streams: stream_tx }, client)?;
     log_crumb("window_create_ok");
 
     // Create the D3D11 device and DXGI swap chain on the HWND owner thread BEFORE showing the
@@ -893,7 +900,7 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
     };
     let audio = {
         let shared = shared.clone();
-        std::thread::Builder::new().name("audio".into()).spawn(move || audio::run(&shared))?
+        std::thread::Builder::new().name("audio".into()).spawn(move || audio::run(&shared, wan))?
     };
     let watchdog_h = {
         let shared = shared.clone();

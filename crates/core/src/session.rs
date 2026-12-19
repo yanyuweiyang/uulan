@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct SessionRequest {
+    pub wan: bool,
     pub addr: String,
     pub port: u16,
     pub password: String,
@@ -241,7 +242,7 @@ impl SessionRequest {
     /// Asks the host for its display sizes if the launcher didn't know them, so that
     /// "native"/4K picks the right codec and bitrate.
     pub fn resolve_native(&mut self) {
-        if self.native.is_some() {
+        if self.wan || self.native.is_some() {
             return;
         }
         if let Some(f) = crate::discovery::probe(&self.addr, self.port, std::time::Duration::from_millis(500)) {
@@ -259,6 +260,7 @@ impl SessionRequest {
     pub fn params(&self, game_mode: bool) -> Params {
         let s = self.settings.for_host(self.host_os);
         let mut p = s.to_params(&self.password, self.display_id, self.native, self.hevc_available);
+        p.wan = self.wan;
         if let Some((w, h)) = self.size_override {
             p.width = w;
             p.height = h;
@@ -414,6 +416,7 @@ mod tests {
             write_msg(&mut s, crate::proto::T_HELLO_ACK, &ack).unwrap();
         });
         let p = Params {
+            wan: false,
             width: 1920,
             height: 1080,
             fps: 60,

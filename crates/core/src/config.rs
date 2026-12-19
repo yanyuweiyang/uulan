@@ -419,6 +419,7 @@ impl Settings {
         let size = self.resolution.estimate(native);
         let hevc = self.use_hevc(size, hevc_available);
         Params {
+            wan: false,
             width: w,
             height: h,
             fps: self.fps,
@@ -460,9 +461,13 @@ fn default_true() -> bool {
 }
 
 /// This computer as a host ("允许被控").
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostConfig {
+    pub p2p_enabled: bool,
+    pub p2p_secret_key: String,
+    pub p2p_relay_urls: Vec<String>,
+    pub p2p_id_server: String,
     pub enabled: bool,
     pub password: String,
     pub port: u16,
@@ -471,9 +476,29 @@ pub struct HostConfig {
     pub show_hud: bool,
 }
 
+impl std::fmt::Debug for HostConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostConfig")
+            .field("enabled", &self.enabled)
+            .field("port", &self.port)
+            .field("show_hud", &self.show_hud)
+            .field("p2p_enabled", &self.p2p_enabled)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, show_hud: true }
+        HostConfig {
+            enabled: false,
+            password: String::new(),
+            port: crate::proto::DEFAULT_PORT,
+            show_hud: true,
+            p2p_enabled: false,
+            p2p_secret_key: String::new(),
+            p2p_relay_urls: Vec::new(),
+            p2p_id_server: String::new(),
+        }
     }
 }
 

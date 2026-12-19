@@ -794,26 +794,29 @@ pub(crate) fn user_config() -> Option<Config> {
 }
 
 /// The console user's host settings; the cached ones at the sign-in screen.
-fn host_config(cached: &mut Option<HostConfig>) -> HostConfig {
-    let user = user_config().map(|c| c.host);
-    match user {
-        Some(h) => {
-            let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled);
-            if changed {
-                if let Ok(b) = serde_json::to_vec(&h) {
-                    let _ = std::fs::write(cache_path(), b);
-                }
-                *cached = Some(h.clone());
-            }
-            h
+fn host_config(cached: &mut Option<(HostConfig, bool)>) -> HostConfig {
+    if let Some(h) = user_config().map(|c| c.host) {
+        let need_write = cached.as_ref().is_none_or(|(c, persisted)| {
+            !persisted || c.port != h.port || c.password != h.password || c.enabled != h.enabled
+                || c.show_hud != h.show_hud || c.p2p_enabled != h.p2p_enabled
+                || c.p2p_secret_key != h.p2p_secret_key || c.p2p_relay_urls != h.p2p_relay_urls
+                || c.p2p_id_server != h.p2p_id_server
+        });
+        if need_write {
+            let dest = cache_path();
+            let tmp = dest.with_extension("json.tmp");
+            let persisted = serde_json::to_vec(&h).is_ok_and(|bytes| {
+                std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, dest)).is_ok()
+            });
+            // Keep the latest settings over logout even if the disk write needs a retry.
+            *cached = Some((h.clone(), persisted));
         }
-        None => {
-            if cached.is_none() {
-                *cached = std::fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
-            }
-            cached.clone().unwrap_or_default()
-        }
+        return h;
     }
+    if cached.is_none() {
+        *cached = std::fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).map(|h| (h, true));
+    }
+    cached.as_ref().map(|(h, _)| h.clone()).unwrap_or_default()
 }
 
 fn effective(h: &HostConfig) -> bool {
@@ -907,16 +910,19 @@ pub fn run_system_host() -> Result<()> {
     // they had just signed in.
     let mut grace_until = signed_in.then(|| Instant::now() + APP_GRACE);
     let mut app_seen = false;
+    let mut bridge_failed = false;
     loop {
         if stop_ev.wait(1000) {
             log("system host: stop requested, disconnecting");
+            server.stop_p2p();
             server.disconnect();
             return Ok(());
         }
         let c = host_config(&mut cached);
         if c.port != cfg.port {
             log(format!("system host: port {} -> {}: restarting", cfg.port, c.port));
-            std::process::exit(0);
+            server.stop_p2p();
+            return Ok(());
         }
         if c.password != cfg.password {
             server.set_password(&c.password);
@@ -942,10 +948,16 @@ pub fn run_system_host() -> Result<()> {
             app_seen = false;
             server.disconnect();
         }
+        let follows = !signed_in || app || grace_until.is_some_and(|t| Instant::now() < t);
         if effective(&cfg) {
-            let follows = !signed_in || app || grace_until.is_some_and(|t| Instant::now() < t);
             server.set_accepting(follows, super::reason::APP_NOT_RUNNING);
         }
+
+        let failed = server.configure_p2p(&cfg, effective(&cfg) && follows).is_err();
+        if failed && !bridge_failed {
+            log("system host: P2P endpoint startup failed; retrying");
+        }
+        bridge_failed = failed;
 
         if let Some(dir) = dir {
             let cmd = dir.join("service-cmd");
@@ -955,8 +967,11 @@ pub fn run_system_host() -> Result<()> {
                     server.disconnect();
                 }
             }
+            let p2p = server.p2p_status();
             let st = serde_json::json!({
                 "peer": *peer.lock().unwrap(),
+                "remote_short_id": p2p.remote_id.as_deref().map(|id| id.chars().take(10).collect::<String>()),
+                "p2p": p2p,
                 "enabled": effective(&cfg),
                 "pid": std::process::id(),
                 "time": crate::config::unix_now(),
@@ -970,10 +985,13 @@ pub fn run_system_host() -> Result<()> {
 }
 
 /// The app's side of service-status.json: the current viewer, if the system host is alive.
-pub fn read_status(dir: &Path) -> Option<Option<String>> {
+pub fn read_status(dir: &Path) -> Option<(Option<String>, uulan_core::target::P2pStatus)> {
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("service-status.json")).ok()?).ok()?;
     let fresh = v["time"].as_u64().is_some_and(|t| crate::config::unix_now().saturating_sub(t) <= 5);
-    fresh.then(|| v["peer"].as_str().map(str::to_string))
+    fresh.then(|| (
+        v["peer"].as_str().map(str::to_string),
+        serde_json::from_value(v["p2p"].clone()).unwrap_or_default(),
+    ))
 }
 
 /// The app asks the system host to end the current session.

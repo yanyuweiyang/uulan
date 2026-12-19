@@ -1,6 +1,8 @@
 # uulan 协议 v2
 
-局域网专用，不做打洞。所有整数都是**小端**。字符串 `str8` = `u8 长度 + UTF-8 字节`。
+局域网会话直接使用 TCP 和 UDP。跨网络会话可选用 iroh，通过设备 ID 连接，优先尝试 NAT 打洞直连，无法直连时使用中继。两种传输共用下述应用层协议：在 iroh 连接上，控制与文件传输使用 QUIC 双向流，媒体和实时输入的 UDP 报文使用 QUIC 数据报。局域网设备发现仍使用本地 UDP 广播。
+
+所有整数都是**小端**。字符串 `str8` = `u8 长度 + UTF-8 字节`。
 
 - 被控端（macOS）监听 TCP `PORT`（默认 47800）、UDP `PORT+1`（媒体）和 UDP `PORT+2`（设备发现）。
 - TCP 走控制和"必须可靠"的数据（按键、鼠标按键、滚轮、光标形状、剪贴板）。
@@ -17,8 +19,8 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器；`0xFFFFFFFF` = 全部屏幕并排总览）, u16 pw_len, pw(utf8)，可选尾部（按固定顺序）：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素；0×0 = 没有），u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比；0×0@0 = 没有），u32 stream（视频流能力：bit3 `CAP_REGIONS`, bit4 `CAP_TIERS`, bit5 `CAP_DUAL_ATLAS`, bit9 `CAP_444`；非 regions 填 0），再可选 u32 ext_flags（本地扩展能力位，与 HelloAck `caps` 高 16 位对齐：bit16 `CAP_ALL_DISPLAYS`, bit17 `CAP_POWER_CTL`, bit18 `CAP_CLIP_RICH`, bit19 `CAP_FILE_MGMT`, bit20 `CAP_HOST_HUD`, bit21 `CAP_FEC`；旧被控端忽略） |
-| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit0..10 为上游能力位，bit16..21 为扩展能力位：`CAP_ALL_DISPLAYS`, `CAP_POWER_CTL`, `CAP_CLIP_RICH`, `CAP_FILE_MGMT`, `CAP_HOST_HUD`, `CAP_FEC`），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。只在 HEVC、被控端有 `CAP_HEVC_REGIONS` 时同意区域更新；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4） |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器；`0xFFFFFFFF` = 全部屏幕并排总览）, u16 pw_len, pw(utf8)，可选尾部（按固定顺序）：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素；0×0 = 没有），u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比；0×0@0 = 没有），u32 stream（视频流能力：bit3 `CAP_REGIONS`, bit4 `CAP_TIERS`, bit5 `CAP_DUAL_ATLAS`, bit9 `CAP_444`；非 regions 填 0），再可选 u32 ext_flags（本地扩展能力位，与 HelloAck `caps` 高 16 位对齐：bit16 `CAP_ALL_DISPLAYS`, bit17 `CAP_POWER_CTL`, bit18 `CAP_CLIP_RICH`, bit19 `CAP_FILE_MGMT`, bit20 `CAP_HOST_HUD`, bit21 `CAP_FEC`，bit22 `CAP_OPUS_AUDIO`，bit23 `CAP_WAN_MODE`。控制端只在 WAN 会话中声明后两位；旧被控端忽略） |
+| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name, u8 os, u32 caps（被控端能力位，见 proto.rs `CAP_*`；bit0..10 为上游能力位，bit16..23 为扩展能力位：`CAP_ALL_DISPLAYS`, `CAP_POWER_CTL`, `CAP_CLIP_RICH`, `CAP_FILE_MGMT`, `CAP_HOST_HUD`, `CAP_FEC`, `CAP_OPUS_AUDIO`, `CAP_WAN_MODE`），再可选 u32 stream（Hello 带了 stream 才有：被控端同意的视频流能力。只在 HEVC、被控端有 `CAP_HEVC_REGIONS` 时同意区域更新；Hello 带了 `F_CHROMA_444` 时还要求 bit4、bit9，否则不同意，退回整幅的 4:4:4） |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上）, u8 flags（bit0=连续滚动：触控板、触摸屏手指拖动、控制端已经平滑过的滚轮，不是一格一格的鼠标滚轮。Mac 被控端给这种滚动打上 Mos 自己的"已平滑"标记，Mos 不再二次平滑放大；滚轮格照常交给 Mos。旧控制端不带这个字节，按滚轮处理；旧被控端忽略它） |
@@ -36,7 +38,7 @@ u8  type
 | 0x24 HostError | H→C | u8 flags（bit0=重连可能有用）+ UTF-8 原因：被控端因为自己这边出了问题（抓屏 / 编码中途失败、Mac 上停止了屏幕共享、很久收不到控制端数据）要结束会话，关闭连接前先发这条；控制端显示原因，bit0 为 1 时先自动重连一次。旧控制端忽略，只看到连接关闭 |
 | 0x25 PrivacyImage | C→H | 控制端下发给被控端的隐私屏图片（分片发送，每片最多 256 KiB）：`u32 total_len, u32 offset, bytes chunk`。`total_len=0` 表示清除图片、恢复黑屏；支持 PNG / JPEG / BMP / GIF / TIFF（最大 64 MiB）。被控端仅保存在当前会话内存中，隐私屏已开启时立即热更新画面；旧版被控端忽略 |
 | 0x26 Chroma | H→C | `u8 mode`（0=4:2:0，1=4:4:4）：被控端在会话中途因转换或编码器回退改变色彩采样时通知控制端同步刷新状态并提示用户；旧控制端忽略 |
-| 0x27 SmallPackets | C→H | u8 1=从下一帧起视频改用小包（每片 1176 字节，UDP 载荷不超过 1200 字节，能过 MTU 1280 的线路，帧头 flags bit1 标明），0=恢复 1376 字节。已经发出的帧保持原来的分片，补发照旧。旧被控端忽略 |
+| 0x27 SmallPackets | C→H | u8 1=从下一帧起视频改用小包（每片 1176 字节，UDP 载荷不超过 1200 字节，能过 MTU 1280 的线路，帧头 flags bit1 标明），0=恢复 1376 字节，2=Tiny（每片 1024 字节，协商 WAN 模式时的初始值）。已经发出的帧保持原来的分片，补发照旧。旧被控端忽略 |
 | 0x28 PowerAction | 双向 | C→H：`u8 action`（0=锁定, 1=睡眠, 2=休眠, 3=重启, 4=关机，需 `CAP_POWER_CTL`）；H→C：`u8 status`（0=成功, 1=失败）+ UTF-8 消息 |
 | 0x29 InputFrozen | H→C | `u8 frozen`（1=被控端悬浮栏/热键暂停远程输入，0=恢复，仅当协商 `CAP_HOST_HUD` 时发送） |
 
@@ -123,17 +125,17 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 
 | type | 方向 | 头之后的内容 |
 |---|---|---|
-| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现），bit2=HEVC 局部更新包（载荷见下文「HEVC 局部更新」，HelloAck 同意了才会出现，和 bit0 不同时出现） |
+| 0x10 Video | H→C | u32 frame_id, u16 idx, u16 count, u64 capture_us（被控端时钟）, payload ≤ 1376 字节；flags bit0=关键帧，bit1=小包（这一帧除最后一片外每片 1176 字节，控制端发过 `0x27 SmallPackets` 才会出现），bit3=`VIDEO_F_TINY`（每片最多 1024 字节，与 bit1 互斥），bit2=HEVC 局部更新包（载荷见下文「HEVC 局部更新」，HelloAck 同意了才会出现，和 bit0 不同时出现） |
 | 0x11 Hello | C→H | u32 last_frame_id（也作保活，告诉被控端 UDP 回包地址） |
 | 0x12 MouseMove | C→H | u32 seq, u16 x, u16 y（绝对位置，0..65535） |
-| 0x13 Nack | C→H | u32 frame_id, u16 n, n×u16 idx（n=0 表示整帧重发） |
+| 0x13 Nack | C→H | u32 frame_id, u16 n, n×u16 idx（n=0 表示整帧重发）；WAN 每包最多 480 个分片序号，超过时分包发送 |
 | 0x14 Ping | C→H | u64 client_us |
 | 0x15 Pong | H→C | 协商 `F_TELEMETRY` 时为 24 字节：`u64 client_us, u64 host_recv_us, u64 host_send_us`（收包后立即记 `host_recv_us`，非阻塞 `sendto` 前记 `host_send_us`）；否则向后兼容 16 字节：`u64 client_us, u64 host_us` |
 | 0x16 Heartbeat | H→C | u32 last_frame_id：每帧最后一个分片发出后立刻发一次（表示这一帧已全部发出），静止时约每 20ms 再发一次 |
 | 0x17 MouseRelative | C→H | u32 seq, i16 dx, i16 dy（游戏模式的原始鼠标位移，不按 seq 丢弃） |
-| 0x18 Audio | H→C | u32 seq, u64 capture_us, u32 sample_rate, u8 channels, u16 frames, 之后是 s16le 交错 PCM；目前固定 48 kHz 立体声，每包 240 帧（5 ms） |
+| 0x18 Audio | H→C | u32 seq, u64 capture_us, u32 sample_rate, u8 channels, u16 frames, flags=0 时后接 s16le 交错 PCM；同时协商 `CAP_WAN_MODE` 与 `CAP_OPUS_AUDIO` 后，flags bit0（`AUDIO_F_OPUS`）表示后接一个 Opus 包；目前固定 48 kHz 立体声，每包 240 帧（5 ms） |
 | 0x19 Telemetry | C→H | 协商 `F_TELEMETRY` 时每 500ms 发送：schema 2 为 112 字节小端（schema 1 为 104 字节，被控端两种都接受）：见下表 |
-| 0x1A VideoFec | H→C | 自适应 XOR FEC 奇偶校验包（仅协商 `CAP_FEC` 且检测到丢包/排队时发送；flags 与对应 `0x10 Video` 一致，包含 `VIDEO_F_KEY`/`VIDEO_F_SMALL`/`VIDEO_F_REGION`）：u32 frame_id, u16 count, u16 group_start, u8 group_size, u8 reserved, u16 xor_len, u64 capture_us, payload |
+| 0x1A VideoFec | H→C | 自适应 XOR FEC 奇偶校验包（仅协商 `CAP_FEC` 且检测到丢包/排队时发送；flags 与对应 `0x10 Video` 一致，包含 `VIDEO_F_KEY`/`VIDEO_F_SMALL`/`VIDEO_F_REGION`/`VIDEO_F_TINY`）：u32 frame_id, u16 count, u16 group_start, u8 group_size, u8 reserved, u16 xor_len, u64 capture_us, payload |
 
 ### UDP `0x19` Telemetry 载荷（schema 2：112 字节小端）
 

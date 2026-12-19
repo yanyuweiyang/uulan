@@ -192,7 +192,7 @@ pub(crate) fn mobile_discover_impl(port: u16, saved_json: &str, timeout_ms: u32)
             for item in arr {
                 if let Some(addr) = item["addr"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let hport = item["port"].as_u64().unwrap_or(port as u64) as u16;
-                    saved.push((addr.to_string(), hport));
+                    if uulan_core::target::Target::is_lan(addr) { saved.push((addr.to_string(), hport)); }
                 }
             }
         }
@@ -371,6 +371,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
     let (vw, vh) = (int("viewport_w", 0) as u16, int("viewport_h", 0) as u16);
     let hevc = flag("hevc");
     let p = Params {
+        wan: false,
         width: int("width", 0) as u16,
         height: int("height", 0) as u16,
         fps: int("fps", 60) as u16,
@@ -390,6 +391,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         },
         regions: false,
     };
+    if !uulan_core::target::Target::is_lan(&host) { return Err("移动端尚不支持 P2P 连接".into()); }
     let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     #[cfg(unix)]
     let tcp_fd = c.tcp_fd();
@@ -1140,6 +1142,7 @@ pub unsafe extern "C" fn uulan_viewer_clear_files(viewer: u64) {
 }
 
 pub(crate) fn viewer_file_connect_impl(viewer: u64, host: &str, port: u16, token: u32) -> Result<(), String> {
+    if !uulan_core::target::Target::is_lan(host) { return Err("移动端尚不支持 P2P 连接".into()); }
     let port = if port == 0 { DEFAULT_PORT } else { port };
     let addr = (host, port)
         .to_socket_addrs()

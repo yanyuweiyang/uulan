@@ -6,12 +6,17 @@ use crate::telemetry::TelemetryDelta;
 
 #[derive(Debug, Default)]
 pub struct FecController {
+    wan_mode: bool,
     group_size: u8,
     clean_reports: u16,
     last_seq: Option<u32>,
 }
 
 impl FecController {
+    pub fn new(wan_mode: bool) -> Self {
+        Self { wan_mode, ..Self::default() }
+    }
+
     pub fn group_size(&self) -> u8 {
         self.group_size
     }
@@ -37,7 +42,7 @@ impl FecController {
         if loss >= 0.05 || ddrops > 0 {
             self.clean_reports = 0;
             self.group_size = 4;
-        } else if loss >= 0.02 {
+        } else if loss >= (if self.wan_mode { 0.01 } else { 0.02 }) {
             self.clean_reports = 0;
             if self.group_size == 0 {
                 self.group_size = 6;
@@ -59,6 +64,13 @@ impl FecController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wan_enables_parity_at_one_percent() {
+        let mut fec = FecController::new(true);
+        assert_eq!(fec.update(1000, 9, 0), 0);
+        assert_eq!(fec.update(1000, 10, 0), 6);
+    }
 
     #[test]
     fn fec_controller_adapts_and_suppresses_on_clean_link() {

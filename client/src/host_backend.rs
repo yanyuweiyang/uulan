@@ -6,7 +6,9 @@
 
 use crate::host::{self, service, HostOptions, Server};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use uulan_core::config::{Config, HostConfig};
+use uulan_core::target::P2pStatus;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 type StatusFn = Box<dyn Fn(Option<String>) + Send + Sync>;
@@ -15,6 +17,8 @@ type StatusFn = Box<dyn Fn(Option<String>) + Send + Sync>;
 pub struct WinHost {
     /// Started on first use and kept (sockets stay bound); switching off only gates it.
     server: Mutex<Option<Arc<Server>>>,
+    system_p2p: Arc<Mutex<P2pStatus>>,
+    device_id: OnceLock<Mutex<Option<String>>>,
     /// Service mode: where the status poller reports (set once it runs).
     service_status: Arc<Mutex<Option<StatusFn>>>,
 }
@@ -29,16 +33,22 @@ impl WinHost {
         self.server.lock().unwrap().is_none() && service::running()
     }
 
+    fn device_id(&self) -> &Mutex<Option<String>> {
+        self.device_id.get_or_init(|| Mutex::new(uulan_p2p::endpoint_id(&Config::load().host.p2p_secret_key).ok()))
+    }
+
     fn watch_service(&self, on_status: StatusFn) {
         let first = self.service_status.lock().unwrap().replace(on_status).is_none();
         if !first {
             return;
         }
         let cb = self.service_status.clone();
+        let system_p2p = self.system_p2p.clone();
         let _ = std::thread::Builder::new().name("service-status".into()).spawn(move || {
             let mut last: Option<Option<String>> = None;
             loop {
-                let now = app_dir().and_then(|d| service::read_status(&d)).flatten();
+                let (now, p2p) = app_dir().and_then(|d| service::read_status(&d)).unwrap_or_default();
+                *system_p2p.lock().unwrap() = p2p;
                 if last.as_ref() != Some(&now) {
                     if let Some(f) = cb.lock().unwrap().as_ref() {
                         f(now.clone());
@@ -68,6 +78,11 @@ impl uulan_ui::HostBackend for WinHost {
             }
         };
         server.set_password(password);
+        let mut config = Config::load().host;
+        config.password = password.to_owned();
+        if server.configure_p2p(&config, true).is_err() {
+            host::log("P2P endpoint startup failed; check the device key and relay configuration");
+        }
         server.set_on_status(on_status);
         server.set_enabled(true);
         Ok(())
@@ -75,6 +90,7 @@ impl uulan_ui::HostBackend for WinHost {
 
     fn stop(&self) {
         if let Some(s) = self.server.lock().unwrap().as_ref() {
+            s.stop_p2p();
             s.set_enabled(false);
         }
     }
@@ -92,6 +108,38 @@ impl uulan_ui::HostBackend for WinHost {
         if let Some(s) = self.server.lock().unwrap().as_ref() {
             s.set_password(password);
         }
+    }
+
+    fn p2p_status(&self) -> P2pStatus {
+        let mut status = match self.server.lock().unwrap().as_ref() {
+            Some(s) => s.p2p_status(),
+            None => self.system_p2p.lock().unwrap().clone(),
+        };
+        if status.endpoint_id.is_none() {
+            status.endpoint_id = self.device_id().lock().unwrap().clone();
+        }
+        status
+    }
+
+    fn set_p2p_config(&self, cfg: &mut HostConfig) -> Result<(), String> {
+        if cfg.p2p_enabled && cfg.p2p_secret_key.is_empty() {
+            cfg.p2p_secret_key = uulan_p2p::generate_secret_key();
+        }
+        if let Some(s) = self.server.lock().unwrap().as_ref() {
+            if s.configure_p2p(cfg, cfg.enabled).is_err() {
+                // The UI only saves accepted edits. Restore its previous endpoint.
+                let previous = Config::load().host;
+                let _ = s.configure_p2p(&previous, previous.enabled);
+                return Err("无法启动 P2P，请检查设备密钥与中继地址".to_owned());
+            }
+        }
+        *self.device_id().lock().unwrap() = uulan_p2p::endpoint_id(&cfg.p2p_secret_key).ok();
+        Ok(())
+    }
+
+    fn reset_p2p_key(&self, cfg: &mut HostConfig) -> Result<(), String> {
+        cfg.p2p_secret_key = uulan_p2p::generate_secret_key();
+        self.set_p2p_config(cfg)
     }
 
     fn permissions(&self) -> Vec<uulan_ui::Permission> {

@@ -75,6 +75,7 @@ pub struct AdaptiveController {
     ladder: Vec<u32>,
     ceiling_fps: u32,
     ceiling_kbps: u32,
+    wan_mode: bool,
     floor_kbps: u32,
 
     rung: usize,
@@ -114,11 +115,17 @@ fn coupled(target_fps: u32, ceiling_fps: u32, net_cap: u32, ceiling_kbps: u32, f
 impl AdaptiveController {
     /// `width`×`height`: the session's stream size; `req_fps`: what the viewer asked for;
     /// `negotiated_*`: the ceilings after the host's limits.
-    pub fn new(width: u32, height: u32, req_fps: u32, negotiated_fps: u32, negotiated_kbps: u32, now_us: u64) -> Self {
+    pub fn new(width: u32, height: u32, req_fps: u32, negotiated_fps: u32, negotiated_kbps: u32, now_us: u64, wan_mode: bool) -> Self {
         let ceiling_fps = negotiated_fps.max(10);
         let ceiling_kbps = negotiated_kbps.max(2_000);
         let is_4k = width as u64 * height as u64 > 2560 * 1600;
-        let floor_kbps = if is_4k && ceiling_kbps >= 8_000 { 8_000 } else { ceiling_kbps.min(2_000) };
+        let floor_kbps = if is_4k && wan_mode {
+            ceiling_kbps.min(3_000)
+        } else if is_4k && ceiling_kbps >= 8_000 {
+            8_000
+        } else {
+            ceiling_kbps.min(2_000)
+        };
 
         let low = req_fps.clamp(10, 30);
         let high = ceiling_fps;
@@ -136,15 +143,14 @@ impl AdaptiveController {
         // encode-bound rule drops straight to the rate it managed within a few seconds.
         let rung = ladder.len() - 1;
         let fps = ladder[rung];
-        // At what the viewer asked for, 4K too: a fixed start below it is a guess at the link, and
-        // probing up from there took minutes (5 % a step). Where the link carries less, the network
-        // rule cuts it.
-        let net_cap_kbps = ceiling_kbps;
+        // WAN starts conservatively and probes up to the negotiated ceiling.
+        let net_cap_kbps = if wan_mode { ceiling_kbps.min(12_000) } else { ceiling_kbps };
         let kbps = coupled(fps, ceiling_fps, net_cap_kbps, ceiling_kbps, floor_kbps);
         AdaptiveController {
             ladder,
             ceiling_fps,
             ceiling_kbps,
+            wan_mode,
             floor_kbps,
             rung,
             fps,
@@ -261,7 +267,11 @@ impl AdaptiveController {
         // raises only some: their p95 jumps while the minimum stays low.
         let queue_us = m.rtt_min_us.saturating_sub(base);
         let delay_bad =
-            m.client_fresh && m.rtt_min_us > 0 && base > 0 && (queue_us > base.max(10_000) || m.rtt_min_us > 25_000);
+            m.client_fresh && m.rtt_min_us > 0 && base > 0 && if self.wan_mode {
+                queue_us > (base / 2).max(15_000)
+            } else {
+                queue_us > base.max(10_000) || m.rtt_min_us > 25_000
+            };
         let client_net_bad = loss_bad || delay_bad;
         self.last_net_bad = client_net_bad || local_net_bad;
         let net_bad = local_net_bad || client_net_bad;
@@ -527,18 +537,37 @@ mod tests {
 
     #[test]
     fn ladder_and_start() {
-        let c = AdaptiveController::new(2560, 1440, 60, 120, 200_000, 0);
+        let c = AdaptiveController::new(2560, 1440, 60, 120, 200_000, 0, false);
         assert_eq!(c.ladder, vec![30, 40, 48, 60, 72, 90, 100, 120]);
         assert_eq!((c.fps(), c.kbps()), (120, 200_000));
-        let c = AdaptiveController::new(3840, 2160, 60, 75, 400_000, 0);
+        let c = AdaptiveController::new(3840, 2160, 60, 75, 400_000, 0, false);
         assert_eq!(*c.ladder.last().unwrap(), 75);
         assert_eq!(c.kbps(), 400_000); // 4K starts at what was asked for, too
         assert_eq!(c.floor_kbps, 8_000);
     }
 
     #[test]
+    fn wan_baseline_and_queue_growth() {
+        let mut c = AdaptiveController::new(3840, 2160, 60, 60, 100_000, 0, true);
+        assert_eq!((c.floor_kbps, c.kbps(), c.ceiling_kbps), (3_000, 12_000, 100_000));
+        let mut m = busy(60);
+        m.rtt_min_us = 60_000;
+        m.rtt_p95_us = 60_000;
+        for t in 5..8 {
+            c.tick(&m, t * 1_000_000);
+            assert!(!c.last_net_bad());
+            assert!(c.kbps() >= 12_000);
+        }
+        m.rtt_min_us = 105_000;
+        m.rtt_p95_us = 105_000;
+        c.tick(&m, 8_000_000);
+        c.tick(&m, 9_000_000);
+        assert!(c.last_net_bad());
+    }
+
+    #[test]
     fn standing_queue_cuts_bitrate_after_two_windows() {
-        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
         let mut t = 5_000_000;
         assert_eq!(c.tick(&busy(60), t), None); // baseline 2 ms
         let mut q = busy(60);
@@ -553,7 +582,7 @@ mod tests {
 
     #[test]
     fn a_long_queue_is_cut_at_once_until_it_drains() {
-        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
         let mut t = 0;
         let mut report = |c: &mut AdaptiveController, rtt_us, missing| {
             t += 500_000;
@@ -575,7 +604,7 @@ mod tests {
 
     #[test]
     fn a_short_queue_is_cut_at_once_only_when_it_overflows() {
-        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
         assert_eq!(c.on_report(2_000, 5_000, 0, 500_000), None);
         // 15 ms of queue: left to the 1 s windows.
         assert_eq!(c.on_report(17_000, 5_000, 0, 1_000_000), None);
@@ -589,7 +618,7 @@ mod tests {
 
     #[test]
     fn encoder_drops_go_straight_to_what_it_managed() {
-        let mut c = AdaptiveController::new(1920, 1080, 60, 144, 100_000, 0);
+        let mut c = AdaptiveController::new(1920, 1080, 60, 144, 100_000, 0, false);
         let mut m = busy(144);
         m.cap_frames = 144;
         m.enc_frames = 70;
@@ -603,7 +632,7 @@ mod tests {
     #[test]
     fn probe_rolls_back_with_backoff() {
         // Below its ceiling (80 of 400 Mbit/s), not to go back to it: a clean busy link probes upward.
-        let mut c = AdaptiveController::new(3840, 2160, 60, 60, 400_000, 0);
+        let mut c = AdaptiveController::new(3840, 2160, 60, 60, 400_000, 0, false);
         (c.net_cap_kbps, c.start_net_cap_kbps, c.kbps) = (80_000, 80_000, 80_000);
         let mut t = 5_000_000;
         let mut probe = None;
@@ -626,7 +655,7 @@ mod tests {
 
     #[test]
     fn recovers_toward_start_when_idle_and_clean() {
-        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
         let mut t = 5_000_000;
         let mut q = busy(60);
         c.tick(&busy(60), t);
@@ -650,7 +679,7 @@ mod tests {
 
     #[test]
     fn a_recovery_step_the_link_cant_carry_goes_back_at_once_and_waits() {
-        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0);
+        let mut c = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
         let mut t = 5_000_000;
         c.tick(&busy(60), t);
         let mut q = busy(60);
@@ -689,7 +718,7 @@ mod tests {
 
     #[test]
     fn a_start_the_link_doesnt_carry_is_cut_while_the_encoder_settles() {
-        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 179_000, 0);
+        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 179_000, 0, false);
         let mut q = busy(144);
         c.tick(&q, 1_000_000); // baseline 2 ms
         q.rtt_min_us = 30_000;
@@ -700,7 +729,7 @@ mod tests {
         let mut e = busy(144);
         e.enc_frames = 70;
         e.enc_superseded = 74;
-        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 179_000, 0);
+        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 179_000, 0, false);
         for s in 1..4 {
             assert_eq!(c.tick(&e, s * 1_000_000), None);
         }
@@ -708,7 +737,7 @@ mod tests {
 
     #[test]
     fn intermittent_desktop_bursts_do_not_collapse_to_floor_and_can_recover_fps() {
-        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 200_000, 0);
+        let mut c = AdaptiveController::new(3840, 2160, 60, 144, 200_000, 0, false);
         let mut t = 5_000_000;
         // 1-2 transient collisions in a 20-frame burst are ignored.
         let mut light = busy(20);
