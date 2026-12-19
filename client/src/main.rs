@@ -257,6 +257,10 @@ fn main() {
         return host::print_clipboard_files(&args[1..]);
     }
     #[cfg(windows)]
+    if args.first().is_some_and(|a| a == host::CLIP_TEXT_ARG) {
+        return host::print_clipboard_text(&args[1..]);
+    }
+    #[cfg(windows)]
     if !args.is_empty() {
         win::attach_console();
     }

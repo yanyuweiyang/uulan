@@ -47,6 +47,8 @@ fn main() {
         display_id: 1,
         last_used: 0,
         os: Some(OS_MAC),
+        mac: None,
+        broadcast: None,
     });
     cfg.hosts.push(SavedHost {
         addr: "192.168.1.30".into(),
@@ -67,6 +69,7 @@ fn main() {
         via: "有线",
         mac_via: "有线",
         os: OS_MAC,
+        mac: None,
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
     let (handle, _) = cx

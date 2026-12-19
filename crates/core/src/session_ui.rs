@@ -3,7 +3,7 @@
 //! (the Mac glue sends `to_json` of these to the Swift side). Command ids are stable: Windows
 //! uses them as menu ids, the Mac viewer as NSMenuItem tags and in its events.
 
-use crate::config::{CodecPref, Quality, Resolution, Settings, FPS_CHOICES};
+use crate::config::{CodecPref, HotkeyConfig, Quality, Resolution, Settings, FPS_CHOICES};
 use crate::net::SessionInfo;
 use crate::proto::{self, DisplayInfo, OS_MAC, OS_WINDOWS};
 use crate::session::SUPER_SCREENS;
@@ -71,6 +71,16 @@ pub enum Cmd {
     BrowseFiles,
     /// Toggle optional 4:4:4 chroma subsampling (requires reconnect).
     Chroma444,
+    /// Toggle D3D11 CAS sharpening on non-integer scaling (Windows viewer).
+    Sharpen,
+    /// Zoom in / out / reset local viewport (Windows viewer).
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    /// Side-by-side overview of all physical displays on the host.
+    AllDisplays,
+    /// Remote host power action (`POWER_*`).
+    Power(u8),
 }
 
 const ID_DISPLAY: u32 = 1000;
@@ -79,6 +89,7 @@ const ID_FPS: u32 = 1200;
 const ID_QUALITY: u32 = 1300;
 const ID_CODEC: u32 = 1400;
 const ID_SUPER_SCREEN: u32 = 1540;
+const ID_POWER: u32 = 1560;
 const ID_COMBO: u32 = 1600;
 
 impl Cmd {
@@ -111,6 +122,12 @@ impl Cmd {
             Cmd::PickPrivacyImage => 1517,
             Cmd::ClearPrivacyImage => 1518,
             Cmd::Regions => 1519,
+            Cmd::AllDisplays => 1520,
+            Cmd::Sharpen => 1521,
+            Cmd::ZoomIn => 1522,
+            Cmd::ZoomOut => 1523,
+            Cmd::ZoomReset => 1524,
+            Cmd::Power(a) => ID_POWER + a as u32,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -147,6 +164,12 @@ impl Cmd {
             1517 => Cmd::PickPrivacyImage,
             1518 => Cmd::ClearPrivacyImage,
             1519 => Cmd::Regions,
+            1520 => Cmd::AllDisplays,
+            1521 => Cmd::Sharpen,
+            1522 => Cmd::ZoomIn,
+            1523 => Cmd::ZoomOut,
+            1524 => Cmd::ZoomReset,
+            _ if at(ID_POWER, 5).is_some() => Cmd::Power(at(ID_POWER, 5)? as u8),
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -184,11 +207,36 @@ pub fn hotkey(letter: char) -> Option<Action> {
     HOTKEYS.iter().find(|(k, _)| k.eq_ignore_ascii_case(&letter)).map(|(_, a)| *a)
 }
 
-fn hotkey_text(viewer: Viewer, k: char) -> String {
-    match viewer {
-        Viewer::Windows => format!("Ctrl+Alt+Shift+{k}"),
-        Viewer::Mac => format!("⌃⌥⇧{k}"),
+/// Resolves a physical PC Set-1 scancode using the user's configured hotkeys.
+pub fn hotkey_action(cfg: &HotkeyConfig, sc: u16) -> Option<Action> {
+    if sc == 0 {
+        return None;
     }
+    Some(match sc {
+        x if x == cfg.fullscreen => Action::Cmd(Cmd::Fullscreen),
+        x if x == cfg.game_mode => Action::Cmd(Cmd::Game),
+        x if x == cfg.menu => Action::OpenMenu,
+        x if x == cfg.toolbar => Action::Cmd(Cmd::Toolbar),
+        x if x == cfg.stats => Action::Cmd(Cmd::Stats),
+        x if x == cfg.minimize => Action::Cmd(Cmd::Minimize),
+        x if x == cfg.disconnect => Action::Cmd(Cmd::Disconnect),
+        x if x == cfg.all_displays => Action::Cmd(Cmd::AllDisplays),
+        _ => return None,
+    })
+}
+
+fn cmd_hotkey_scancode(cfg: &HotkeyConfig, cmd: Cmd) -> Option<u16> {
+    let sc = match cmd {
+        Cmd::Fullscreen => cfg.fullscreen,
+        Cmd::Game => cfg.game_mode,
+        Cmd::Toolbar => cfg.toolbar,
+        Cmd::Stats => cfg.stats,
+        Cmd::Minimize => cfg.minimize,
+        Cmd::Disconnect => cfg.disconnect,
+        Cmd::AllDisplays => cfg.all_displays,
+        _ => return None,
+    };
+    (sc != 0).then_some(sc)
 }
 
 // ---- key combos ----
@@ -367,6 +415,7 @@ pub enum Icon {
     ExitFullscreen,
     Minimize,
     Disconnect,
+    Power,
 }
 
 impl Icon {
@@ -391,6 +440,7 @@ impl Icon {
             Icon::ExitFullscreen => "exit_fullscreen",
             Icon::Minimize => "minimize",
             Icon::Disconnect => "disconnect",
+            Icon::Power => "power",
         }
     }
 }
@@ -428,14 +478,15 @@ impl Entry {
         Entry::Sub { label: label.into(), icon: Some(icon), items }
     }
 
-    fn with_hotkey(self, viewer: Viewer) -> Entry {
+    fn with_hotkey(self, st: &State) -> Entry {
         match self {
             Entry::Item { cmd: Some(c), label, checked, enabled, icon, .. } => Entry::Item {
                 label,
                 cmd: Some(c),
                 checked,
                 enabled,
-                keys: c.hotkey().map(|k| hotkey_text(viewer, k)),
+                keys: cmd_hotkey_scancode(&st.settings.hotkeys, c)
+                    .and_then(|sc| st.settings.hotkeys.format_shortcut(st.viewer == Viewer::Windows, sc)),
                 icon,
             },
             e => e,
@@ -473,15 +524,21 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
     let s = st.settings;
     if let Some(i) = st.stream {
         if i.displays.len() > 1 {
-            let items = i
-                .displays
-                .iter()
-                .enumerate()
-                .map(|(k, d)| {
-                    let label = format!("{}  {}×{}{}", d.name, d.width, d.height, if d.main { "（主）" } else { "" });
-                    Entry::cmd(label, Cmd::Display(k), d.id == i.display_id)
-                })
-                .collect();
+            let mut items = Vec::new();
+            if st.viewer == Viewer::Windows
+                && (i.caps & proto::CAP_ALL_DISPLAYS != 0 || i.display_id == proto::ALL_DISPLAYS)
+            {
+                items.push(Entry::cmd(
+                    "全部屏幕（并排总览）",
+                    Cmd::AllDisplays,
+                    i.display_id == proto::ALL_DISPLAYS,
+                ));
+                items.push(Entry::Separator);
+            }
+            for (k, d) in i.displays.iter().enumerate() {
+                let label = format!("{}  {}×{}{}", d.name, d.width, d.height, if d.main { "（主）" } else { "" });
+                items.push(Entry::cmd(label, Cmd::Display(k), d.id == i.display_id));
+            }
             out.push(Entry::sub("显示器", Icon::Display, items));
         }
     }
@@ -537,7 +594,7 @@ fn file_items(st: &State) -> Vec<Entry> {
     if st.viewer == Viewer::Windows {
         out.push(Entry::cmd("发送文件夹…", Cmd::SendFolder, false));
     }
-    out.push(Entry::cmd("从对方下载…", Cmd::BrowseFiles, false));
+    out.push(Entry::cmd("文件管理器…", Cmd::BrowseFiles, false));
     if st.can(proto::CAP_FILE_PULL) {
         out.push(Entry::cmd("接收对方复制的文件", Cmd::PullFiles, false));
     }
@@ -599,6 +656,16 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if v == Viewer::Windows {
                 out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
+                out.push(Entry::cmd("画面锐化（非整数缩放）", Cmd::Sharpen, s.sharpen));
+                out.push(Entry::sub(
+                    "局部缩放",
+                    Icon::Resolution,
+                    vec![
+                        Entry::cmd("放大画面", Cmd::ZoomIn, false),
+                        Entry::cmd("缩小画面", Cmd::ZoomOut, false),
+                        Entry::cmd("重置缩放 (100%)", Cmd::ZoomReset, false),
+                    ],
+                ));
             }
             out.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
         }
@@ -680,8 +747,8 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
                 }
                 more.push(Entry::Separator);
             }
-            more.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
-            more.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(v));
+            more.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(st));
+            more.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(st));
             more.push(chroma_444_entry(st));
             more.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if st.swap_applies() {
@@ -689,14 +756,35 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             }
             if v == Viewer::Windows {
                 more.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
+                more.push(Entry::cmd("画面锐化（非整数缩放）", Cmd::Sharpen, s.sharpen));
+                more.push(Entry::sub(
+                    "局部缩放",
+                    Icon::Resolution,
+                    vec![
+                        Entry::cmd("放大画面", Cmd::ZoomIn, false),
+                        Entry::cmd("缩小画面", Cmd::ZoomOut, false),
+                        Entry::cmd("重置缩放 (100%)", Cmd::ZoomReset, false),
+                    ],
+                ));
             }
             more.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
             out.push(Entry::sub("更多", Icon::More, more));
+            if v == Viewer::Windows && st.stream.is_some_and(|i| i.caps & proto::CAP_POWER_CTL != 0) {
+                let power_items = vec![
+                    Entry::cmd("锁定屏幕", Cmd::Power(proto::POWER_LOCK), false),
+                    Entry::cmd("睡眠", Cmd::Power(proto::POWER_SLEEP), false),
+                    Entry::cmd("休眠", Cmd::Power(proto::POWER_HIBERNATE), false),
+                    Entry::Separator,
+                    Entry::cmd("重启电脑…", Cmd::Power(proto::POWER_RESTART), false),
+                    Entry::cmd("关机…", Cmd::Power(proto::POWER_SHUTDOWN), false),
+                ];
+                out.push(Entry::sub("电源", Icon::Power, power_items));
+            }
             out.push(Entry::Separator);
             // Last, like other remote desktops: leave fullscreen, put away, end.
             let (fs, fs_icon) =
                 if st.fullscreen { ("退出全屏", Icon::ExitFullscreen) } else { ("全屏", Icon::Fullscreen) };
-            out.push(Entry::cmd(fs, Cmd::Fullscreen, false).with_hotkey(v).with_icon(fs_icon));
+            out.push(Entry::cmd(fs, Cmd::Fullscreen, false).with_hotkey(st).with_icon(fs_icon));
             out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_icon(Icon::Minimize));
             out.push(Entry::cmd("断开连接", Cmd::Disconnect, false).with_icon(Icon::Disconnect));
         }
@@ -801,23 +889,32 @@ const TAB_NAME_MAX: usize = 16;
 
 pub fn display_tabs(st: &State) -> Vec<DisplayTab> {
     let Some(i) = st.stream.filter(|i| i.displays.len() > 1) else { return Vec::new() };
-    i.displays
-        .iter()
-        .enumerate()
-        .map(|(k, d)| {
-            let short = format!("显示屏 {}", k + 1);
-            let name = d.name.trim();
-            let label = if name.is_empty() {
-                short.clone()
-            } else if name.chars().count() > TAB_NAME_MAX {
-                format!("{short} ({}…)", name.chars().take(TAB_NAME_MAX - 1).collect::<String>().trim_end())
-            } else {
-                format!("{short} ({name})")
-            };
-            let tip = format!("{}  {}×{}{}", if name.is_empty() { &short } else { name }, d.width, d.height, if d.main { "（主）" } else { "" });
-            DisplayTab { label, short, tip, cmd: Cmd::Display(k), current: d.id == i.display_id }
-        })
-        .collect()
+    let mut tabs = Vec::new();
+    if st.viewer == Viewer::Windows
+        && (i.caps & proto::CAP_ALL_DISPLAYS != 0 || i.display_id == proto::ALL_DISPLAYS)
+    {
+        tabs.push(DisplayTab {
+            label: "全部屏幕".into(),
+            short: "全屏组".into(),
+            tip: "单窗口并排显示对方所有物理屏幕".into(),
+            cmd: Cmd::AllDisplays,
+            current: i.display_id == proto::ALL_DISPLAYS,
+        });
+    }
+    for (k, d) in i.displays.iter().enumerate() {
+        let short = format!("显示屏 {}", k + 1);
+        let name = d.name.trim();
+        let label = if name.is_empty() {
+            short.clone()
+        } else if name.chars().count() > TAB_NAME_MAX {
+            format!("{short} ({}…)", name.chars().take(TAB_NAME_MAX - 1).collect::<String>().trim_end())
+        } else {
+            format!("{short} ({name})")
+        };
+        let tip = format!("{}  {}×{}{}", if name.is_empty() { &short } else { name }, d.width, d.height, if d.main { "（主）" } else { "" });
+        tabs.push(DisplayTab { label, short, tip, cmd: Cmd::Display(k), current: d.id == i.display_id });
+    }
+    tabs
 }
 
 // ---- applying commands ----
@@ -868,6 +965,10 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
         }
         Cmd::Vsync => {
             s.vsync = !s.vsync;
+            false
+        }
+        Cmd::Sharpen => {
+            s.sharpen = !s.sharpen;
             false
         }
         Cmd::Stats => {
@@ -1034,6 +1135,34 @@ mod tests {
         }
         assert_eq!(Cmd::from_id(999), None);
         assert_eq!(Cmd::from_id(1599), None);
+        assert_eq!(Cmd::from_id(Cmd::Power(proto::POWER_LOCK).id()), Some(Cmd::Power(proto::POWER_LOCK)));
+    }
+
+    #[test]
+    fn power_and_all_displays_gated_by_caps_and_windows_viewer() {
+        let s = Settings::default();
+        let mut st = stream(OS_WINDOWS, 2);
+        assert!(!menu(MenuKind::Full, &state(Viewer::Windows, &s, Some(&st)))
+            .iter()
+            .any(|e| matches!(e, Entry::Sub { label, .. } if label == "电源")));
+        assert!(!display_tabs(&state(Viewer::Windows, &s, Some(&st)))
+            .iter()
+            .any(|t| t.cmd == Cmd::AllDisplays));
+
+        st.caps |= proto::CAP_POWER_CTL | proto::CAP_ALL_DISPLAYS;
+        assert!(menu(MenuKind::Full, &state(Viewer::Windows, &s, Some(&st)))
+            .iter()
+            .any(|e| matches!(e, Entry::Sub { label, .. } if label == "电源")));
+        assert!(display_tabs(&state(Viewer::Windows, &s, Some(&st)))
+            .iter()
+            .any(|t| t.cmd == Cmd::AllDisplays));
+        // Mac viewer stays free of Windows-only power/composite controls.
+        assert!(!menu(MenuKind::Full, &state(Viewer::Mac, &s, Some(&st)))
+            .iter()
+            .any(|e| matches!(e, Entry::Sub { label, .. } if label == "电源")));
+        assert!(!display_tabs(&state(Viewer::Mac, &s, Some(&st)))
+            .iter()
+            .any(|t| t.cmd == Cmd::AllDisplays));
     }
 
     /// Features are offered by what the host says it can do, not by its OS.
@@ -1187,13 +1316,13 @@ mod tests {
         };
         let mut w = state(Viewer::Windows, &s, Some(&st));
         let names: Vec<_> = files(&w).into_iter().map(|(l, _)| l).collect();
-        assert_eq!(names, ["发送文件…", "发送文件夹…", "从对方下载…", "接收对方复制的文件", "取消所有传输"]);
+        assert_eq!(names, ["发送文件…", "发送文件夹…", "文件管理器…", "接收对方复制的文件", "取消所有传输"]);
         assert_eq!(files(&w)[4].1, false);
         w.transfers = true;
         assert_eq!(files(&w)[4].1, true);
         let m = state(Viewer::Mac, &s, Some(&st));
         let names: Vec<_> = files(&m).into_iter().map(|(l, _)| l).collect();
-        assert_eq!(names, ["发送文件…", "从对方下载…", "接收对方复制的文件", "取消所有传输"]);
+        assert_eq!(names, ["发送文件…", "文件管理器…", "接收对方复制的文件", "取消所有传输"]);
         assert_eq!(Cmd::from_id(Cmd::BrowseFiles.id()), Some(Cmd::BrowseFiles));
     }
 

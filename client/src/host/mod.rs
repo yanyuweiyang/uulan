@@ -13,6 +13,7 @@ pub(crate) mod display_off;
 mod displays;
 mod encoder;
 mod hdr;
+mod hud;
 mod input;
 mod mouse;
 pub(crate) use input::self_elevated;
@@ -25,6 +26,7 @@ pub(crate) mod privacy;
 mod reason;
 pub mod service;
 pub mod vdisplay;
+mod wgc;
 mod worker;
 
 use crate::proto::*;
@@ -271,6 +273,42 @@ pub(crate) fn copied_files() -> Result<Vec<std::path::PathBuf>, String> {
             }
         }
     })
+}
+
+/// `uulan.exe --clipboard-text <patience ms>`: prints rich/plain text on the clipboard
+/// for `--system-host` when a user-session OLE/delayed-render app cannot be read as SYSTEM.
+pub const CLIP_TEXT_ARG: &str = "--clipboard-text";
+
+pub fn print_clipboard_text(args: &[String]) {
+    let ms = args.first().and_then(|a| a.parse().ok()).unwrap_or(50).min(5000);
+    let r = crate::win::clipboard::read_text_or_rich(
+        Default::default(),
+        900 * 1024,
+        CLIP_RICH_MAX_BYTES,
+        std::time::Duration::from_millis(ms),
+    );
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(&r.encode_pipe()).and_then(|()| out.flush());
+}
+
+/// Reads plain/rich clipboard text as the signed-in console user when `--system-host` could not
+/// read it directly from `LocalSystem`.
+pub(crate) fn read_copied_text_as_user(patience: std::time::Duration) -> crate::win::clipboard::TextRead {
+    use crate::win::clipboard::TextRead;
+    if !system_mode() {
+        return TextRead::Empty;
+    }
+    let ms = patience.as_millis().to_string();
+    match service::output_as_user(&[CLIP_TEXT_ARG, &ms], patience + std::time::Duration::from_secs(3)) {
+        Ok(out) => TextRead::decode_pipe(&out).unwrap_or_else(|| {
+            log("clipboard: unexpected --clipboard-text output from user session");
+            TextRead::Empty
+        }),
+        Err(e) => {
+            log(format!("clipboard: can't read text as signed-in user: {e:#}"));
+            TextRead::Empty
+        }
+    }
 }
 
 /// Grants SYSTEM / Administrators / interactive desktop users local COM access so Explorer in

@@ -3,11 +3,19 @@
 //! mouse pointer into the picture. Plain functions so they are tested on every platform.
 
 /// Quarter turns clockwise that make the duplicated scan-out image upright (DXGI_MODE_ROTATION
-/// ROTATE90 = 1, ROTATE180 = 2, ROTATE270 = 3), as the GPU path's video processor rotates it.
-pub fn rotate_bgra(src: &[u8], stride: usize, (sw, sh): (u32, u32), quarter_turns: u8) -> (Vec<u8>, u32, u32) {
+/// ROTATE90 = 1, ROTATE180 = 2, ROTATE270 = 3), as the GPU path's video processor rotates it,
+/// writing into `out` (reusing its capacity). Returns the rotated `(width, height)`.
+pub fn rotate_bgra_into(
+    src: &[u8],
+    stride: usize,
+    (sw, sh): (u32, u32),
+    quarter_turns: u8,
+    out: &mut Vec<u8>,
+) -> (u32, u32) {
     let (sw, sh) = (sw as usize, sh as usize);
     let (w, h) = if quarter_turns % 2 == 1 { (sh, sw) } else { (sw, sh) };
-    let mut out = vec![0u8; w * h * 4];
+    let need = w * h * 4;
+    out.resize(need, 0);
     for y in 0..h {
         for x in 0..w {
             let (sx, sy) = match quarter_turns % 4 {
@@ -20,7 +28,15 @@ pub fn rotate_bgra(src: &[u8], stride: usize, (sw, sh): (u32, u32), quarter_turn
             out[(y * w + x) * 4..][..4].copy_from_slice(&src[s..s + 4]);
         }
     }
-    (out, w as u32, h as u32)
+    (w as u32, h as u32)
+}
+
+/// Quarter turns clockwise that make the duplicated scan-out image upright (DXGI_MODE_ROTATION
+/// ROTATE90 = 1, ROTATE180 = 2, ROTATE270 = 3), as the GPU path's video processor rotates it.
+pub fn rotate_bgra(src: &[u8], stride: usize, (sw, sh): (u32, u32), quarter_turns: u8) -> (Vec<u8>, u32, u32) {
+    let mut out = Vec::new();
+    let (w, h) = rotate_bgra_into(src, stride, (sw, sh), quarter_turns, &mut out);
+    (out, w, h)
 }
 
 /// For each of `dst` output pixels, the source pixels it covers: [a, b), at least one.

@@ -21,6 +21,8 @@ pub enum Copy {
     /// A picture, as PNG.
     Picture(Vec<u8>),
     Text(String),
+    Html { plain: String, html: Vec<u8> },
+    Rtf { plain: String, rtf: Vec<u8> },
     /// Something else, or nothing.
     Other,
 }
@@ -29,6 +31,8 @@ pub enum Copy {
 pub enum Do {
     Nothing,
     Text(String),
+    Html { plain: String, html: Vec<u8> },
+    Rtf { plain: String, rtf: Vec<u8> },
     Files(Vec<PathBuf>),
     /// Announce the picture (PNG).
     Picture(Vec<u8>),
@@ -44,6 +48,8 @@ impl Do {
         match self {
             Do::Nothing => "nothing".into(),
             Do::Text(t) => format!("text ({} bytes)", t.len()),
+            Do::Html { plain, html } => format!("html (plain {} bytes, html {} bytes)", plain.len(), html.len()),
+            Do::Rtf { plain, rtf } => format!("rtf (plain {} bytes, rtf {} bytes)", plain.len(), rtf.len()),
             Do::Files(f) => format!("{} files", f.len()),
             Do::Picture(p) => format!("picture ({} bytes)", p.len()),
             Do::PutBack(p) => format!("微信输入法 made the picture a file: put back ({} bytes)", p.len()),
@@ -157,6 +163,21 @@ impl ClipWatch {
                 self.last.other_copied();
                 self.announced = false;
                 Do::Text(t)
+            }
+            Copy::Html { plain, html } if !html.is_empty() && plain.len() + html.len() + 4 <= MAX_TEXT => {
+                self.last.other_copied();
+                self.announced = false;
+                Do::Html { plain, html }
+            }
+            Copy::Rtf { plain, rtf } if !rtf.is_empty() && plain.len() + rtf.len() + 4 <= MAX_TEXT => {
+                self.last.other_copied();
+                self.announced = false;
+                Do::Rtf { plain, rtf }
+            }
+            Copy::Html { plain, .. } | Copy::Rtf { plain, .. } if !plain.is_empty() && plain.len() <= MAX_TEXT => {
+                self.last.other_copied();
+                self.announced = false;
+                Do::Text(plain)
             }
             _ => {
                 self.last.other_copied();

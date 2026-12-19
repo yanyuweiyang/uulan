@@ -2,6 +2,7 @@
 //! Keys arrive as PC Set-1 scancodes (0xE0xx = extended), which Windows takes as they are.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -9,11 +10,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+#[derive(Clone)]
+enum TargetArea {
+    Single(RECT),
+    Composite(super::displays::CompositeLayout),
+}
+
 pub struct Injector {
-    /// The captured monitor in desktop coordinates (another one after 熄屏 switches it).
-    rect: Mutex<RECT>,
+    /// The captured monitor(s) in desktop coordinates (another one after 熄屏 switches it).
+    target: Mutex<TargetArea>,
     state: Mutex<State>,
     blocked: Mutex<Blocked>,
+    frozen: AtomicBool,
     /// Tells the viewer Windows drops its input to this exe (Some) or lets it through again (None).
     on_blocked: Box<dyn Fn(Option<&str>) + Send + Sync>,
 }
@@ -136,10 +144,23 @@ impl Injector {
     pub fn new(rect: RECT, on_blocked: Box<dyn Fn(Option<&str>) + Send + Sync>) -> Self {
         let pos = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
         Injector {
-            rect: Mutex::new(rect),
+            target: Mutex::new(TargetArea::Single(rect)),
             state: Mutex::new(State { pos, ..Default::default() }),
             blocked: Mutex::new(Blocked::default()),
+            frozen: AtomicBool::new(false),
             on_blocked,
+        }
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Relaxed)
+    }
+
+    /// Freezes or resumes remote input injection. When freezing, releases any held keys/buttons.
+    pub fn set_frozen(&self, on: bool) {
+        self.frozen.store(on, Relaxed);
+        if on {
+            self.release_all();
         }
     }
 
@@ -198,15 +219,24 @@ impl Injector {
 
     /// The stream now shows the monitor at `rect` (熄屏 moved it to a virtual one, or back).
     pub fn set_rect(&self, rect: RECT) {
-        *self.rect.lock().unwrap() = rect;
+        *self.target.lock().unwrap() = TargetArea::Single(rect);
+    }
+
+    /// The stream shows a composite of multiple monitors.
+    pub fn set_composite(&self, layout: super::displays::CompositeLayout) {
+        *self.target.lock().unwrap() = TargetArea::Composite(layout);
     }
 
     /// 0..65535 over the stream -> desktop pixel.
     fn point(&self, x: u16, y: u16) -> (i32, i32) {
-        let r = *self.rect.lock().unwrap();
-        let w = (r.right - r.left) as i64;
-        let h = (r.bottom - r.top) as i64;
-        (r.left + (x as i64 * w / 65536) as i32, r.top + (y as i64 * h / 65536) as i32)
+        match &*self.target.lock().unwrap() {
+            TargetArea::Single(r) => {
+                let w = (r.right - r.left) as i64;
+                let h = (r.bottom - r.top) as i64;
+                (r.left + (x as i64 * w / 65536) as i32, r.top + (y as i64 * h / 65536) as i32)
+            }
+            TargetArea::Composite(layout) => layout.map_normalized(x, y),
+        }
     }
 
     /// Absolute move in SendInput's 0..65535 virtual-desktop coordinates.
@@ -223,6 +253,9 @@ impl Injector {
     }
 
     pub fn mouse_move(&self, x: u16, y: u16) {
+        if self.is_frozen() {
+            return;
+        }
         let p = self.point(x, y);
         self.state.lock().unwrap().pos = p;
         self.send(&[Self::abs_move(p)]);
@@ -230,11 +263,17 @@ impl Injector {
 
     /// Game mode: raw relative motion (games read it as WM_INPUT deltas).
     pub fn mouse_rel(&self, dx: i16, dy: i16) {
+        if self.is_frozen() {
+            return;
+        }
         self.send(&[mouse(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)]);
     }
 
     /// `at_current`: game mode, press where the pointer already is.
     pub fn button(&self, b: u8, down: bool, x: u16, y: u16, at_current: bool) {
+        if self.is_frozen() {
+            return;
+        }
         let (flags, data) = match (b, down) {
             (0, true) => (MOUSEEVENTF_LEFTDOWN, 0),
             (0, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -264,6 +303,9 @@ impl Injector {
 
     /// 1/120 notch units; dy > 0 = up (same sign as WHEEL_DELTA), dx > 0 = right.
     pub fn scroll(&self, dx: i16, dy: i16) {
+        if self.is_frozen() {
+            return;
+        }
         let mut v = Vec::with_capacity(2);
         if dy != 0 {
             v.push(mouse(0, 0, dy as i32, MOUSEEVENTF_WHEEL));
@@ -293,6 +335,9 @@ impl Injector {
     }
 
     pub fn key(&self, sc: u16, down: bool) {
+        if self.is_frozen() {
+            return;
+        }
         // The right Shift as Windows viewers up to 0.5.0 send it; it is not an extended key.
         let sc = if sc == 0xE036 { 0x36 } else { sc };
         let mut st = self.state.lock().unwrap();
@@ -356,5 +401,29 @@ impl Injector {
         if !v.is_empty() {
             self.send(&v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn freeze_blocks_input_and_clears_held_state() {
+        let inj = Injector::new(RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, Box::new(|_| {}));
+        assert!(!inj.is_frozen());
+        inj.state.lock().unwrap().keys.insert(0x1E);
+        inj.state.lock().unwrap().buttons = 1;
+        inj.set_frozen(true);
+        assert!(inj.is_frozen());
+        assert!(inj.state.lock().unwrap().keys.is_empty());
+        assert_eq!(inj.state.lock().unwrap().buttons, 0);
+        // Calls while frozen are ignored and do not re-populate held state.
+        inj.key(0x1E, true);
+        inj.button(0, true, 1000, 1000, false);
+        assert!(inj.state.lock().unwrap().keys.is_empty());
+        assert_eq!(inj.state.lock().unwrap().buttons, 0);
+        inj.set_frozen(false);
+        assert!(!inj.is_frozen());
     }
 }

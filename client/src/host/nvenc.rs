@@ -57,6 +57,12 @@ const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
 const NV_ENC_BUFFER_FORMAT_AYUV: u32 = 0x0400_0000;
 
 const NV_ENC_PARAMS_RC_CBR: u32 = 0x2;
+const NV_ENC_TWO_PASS_DISABLED: u32 = 0;
+const NV_ENC_TWO_PASS_QUARTER_RESOLUTION: u32 = 1;
+const NV_ENC_RC_ENABLE_AQ: u32 = 1 << 3;
+const NV_ENC_RC_ZERO_REORDER_DELAY: u32 = 1 << 9;
+const NV_ENC_RC_AQ_STRENGTH_SHIFT: u32 = 12;
+const NV_ENC_RC_AQ_STRENGTH_MASK: u32 = 0xF << 12;
 const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
 const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x01;
 const NV_ENC_PIC_TYPE_I: u32 = 0x02;
@@ -779,15 +785,26 @@ fn fill_vui(vui: &mut NvEncConfigVuiParameters) {
     vui.colour_matrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
 }
 
+fn vbv_bits_for(bps: u32, fps: u32) -> u32 {
+    let fps = fps.max(1) as u64;
+    let bps64 = bps as u64;
+    // Preserve 1.5 frames of VBV up to 90 fps, and at least 1/60 s headroom at 120-240 fps.
+    ((bps64 * 3) / (2 * fps))
+        .max(bps64 / 60)
+        .min((bps64 / 10).max(16_000))
+        .max(16_000) as u32
+}
+
 fn configure_codec(
     cfg: &mut NvEncConfig,
     hevc: bool,
     chroma_444: bool,
     fps: u32,
     kbps: u32,
+    two_pass: bool,
 ) {
     let bps = kbps.saturating_mul(1000).max(100_000);
-    let vbv = (bps / fps.max(1)).max(16_000);
+    let vbv = vbv_bits_for(bps, fps);
     cfg.gop_length = INFINITE_GOP;
     cfg.frame_interval_p = 1;
     cfg.rc_params.version = NV_ENC_RC_PARAMS_VER;
@@ -797,7 +814,9 @@ fn configure_codec(
     cfg.rc_params.vbv_buffer_size = vbv;
     cfg.rc_params.vbv_initial_delay = vbv;
     cfg.rc_params.low_delay_key_frame_scale = 1;
-    cfg.rc_params.bits |= 1 << 9; // zeroReorderDelay = 1
+    cfg.rc_params.bits |= NV_ENC_RC_ENABLE_AQ | NV_ENC_RC_ZERO_REORDER_DELAY;
+    cfg.rc_params.bits = (cfg.rc_params.bits & !NV_ENC_RC_AQ_STRENGTH_MASK) | (2u32 << NV_ENC_RC_AQ_STRENGTH_SHIFT);
+    cfg.rc_params.multi_pass = if two_pass { NV_ENC_TWO_PASS_QUARTER_RESOLUTION } else { NV_ENC_TWO_PASS_DISABLED };
     cfg.profile_guid = match (hevc, chroma_444) {
         (true, true) => NV_ENC_HEVC_PROFILE_FREXT_GUID,
         (true, false) => NV_ENC_HEVC_PROFILE_MAIN_GUID,
@@ -889,57 +908,70 @@ fn init_session(
     hevc: bool,
     chroma_444: bool,
     preset: u8,
-) -> Result<(SessionHandle, NvEncConfig)> {
-    let mut sess = SessionHandle::open(api, device)?;
+) -> Result<(SessionHandle, NvEncConfig, bool)> {
     let codec_guid = if hevc { NV_ENC_CODEC_HEVC_GUID } else { NV_ENC_CODEC_H264_GUID };
-    if !sess.encode_guids()?.contains(&codec_guid) {
-        bail!("GPU NVENC 不支持 {}", if hevc { "HEVC" } else { "H.264" });
-    }
-    if chroma_444 && !sess.supports_444(codec_guid) {
-        bail!("GPU NVENC 不支持 {} 4:4:4 (AYUV)", if hevc { "HEVC" } else { "H.264" });
-    }
-
+    let buffer_fmt = if chroma_444 { NV_ENC_BUFFER_FORMAT_AYUV } else { NV_ENC_BUFFER_FORMAT_NV12 };
     let get_preset = api
         .fns()
         .nv_enc_get_encode_preset_config_ex
         .context("nvEncGetEncodePresetConfigEx 缺失")?;
-    let mut preset_cfg: NvEncPresetConfig = unsafe { std::mem::zeroed() };
-    preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
-    preset_cfg.preset_cfg.version = NV_ENC_CONFIG_VER;
-    let st = unsafe {
-        get_preset(
-            sess.enc,
-            codec_guid,
-            preset_guid(preset),
-            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-            &mut preset_cfg,
-        )
-    };
-    check_status(api, sess.enc, st, "nvEncGetEncodePresetConfigEx")?;
-
-    let mut cfg = preset_cfg.preset_cfg;
-    cfg.version = NV_ENC_CONFIG_VER;
-    configure_codec(&mut cfg, hevc, chroma_444, fps, kbps);
-
     let init_fn = api.fns().nv_enc_initialize_encoder.context("nvEncInitializeEncoder 缺失")?;
-    let buffer_fmt = if chroma_444 { NV_ENC_BUFFER_FORMAT_AYUV } else { NV_ENC_BUFFER_FORMAT_NV12 };
-    let mut init = build_init_params(codec_guid, preset, w, h, fps, buffer_fmt, &mut cfg);
-    let st = unsafe { init_fn(sess.enc, &mut init) };
-    check_status(api, sess.enc, st, "nvEncInitializeEncoder")?;
-
     let create_bs =
         api.fns().nv_enc_create_bitstream_buffer.context("nvEncCreateBitstreamBuffer 缺失")?;
-    let mut bs: NvEncCreateBitstreamBuffer = unsafe { std::mem::zeroed() };
-    bs.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-    let st = unsafe { create_bs(sess.enc, &mut bs) };
-    check_status(api, sess.enc, st, "nvEncCreateBitstreamBuffer")?;
-    sess.bitstream = bs.bitstream_buffer;
-    Ok((sess, cfg))
+
+    let try_open = |two_pass: bool| -> Result<(SessionHandle, NvEncConfig)> {
+        let mut sess = SessionHandle::open(api, device)?;
+        if !sess.encode_guids()?.contains(&codec_guid) {
+            bail!("GPU NVENC 不支持 {}", if hevc { "HEVC" } else { "H.264" });
+        }
+        if chroma_444 && !sess.supports_444(codec_guid) {
+            bail!("GPU NVENC 不支持 {} 4:4:4 (AYUV)", if hevc { "HEVC" } else { "H.264" });
+        }
+        let mut preset_cfg: NvEncPresetConfig = unsafe { std::mem::zeroed() };
+        preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
+        preset_cfg.preset_cfg.version = NV_ENC_CONFIG_VER;
+        let st = unsafe {
+            get_preset(
+                sess.enc,
+                codec_guid,
+                preset_guid(preset),
+                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                &mut preset_cfg,
+            )
+        };
+        check_status(api, sess.enc, st, "nvEncGetEncodePresetConfigEx")?;
+
+        let mut cfg = preset_cfg.preset_cfg;
+        cfg.version = NV_ENC_CONFIG_VER;
+        configure_codec(&mut cfg, hevc, chroma_444, fps, kbps, two_pass);
+
+        let mut init = build_init_params(codec_guid, preset, w, h, fps, buffer_fmt, &mut cfg);
+        let st = unsafe { init_fn(sess.enc, &mut init) };
+        check_status(api, sess.enc, st, "nvEncInitializeEncoder")?;
+
+        let mut bs: NvEncCreateBitstreamBuffer = unsafe { std::mem::zeroed() };
+        bs.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        let st = unsafe { create_bs(sess.enc, &mut bs) };
+        check_status(api, sess.enc, st, "nvEncCreateBitstreamBuffer")?;
+        sess.bitstream = bs.bitstream_buffer;
+        Ok((sess, cfg))
+    };
+
+    // Prefer quarter-resolution two-pass for sharper CBR motion; fall back cleanly if unsupported.
+    match try_open(true) {
+        Ok((sess, cfg)) => Ok((sess, cfg, true)),
+        Err(e) => {
+            super::log(format!("nvenc: two-pass init failed ({e:#}), retrying single-pass"));
+            let (sess, cfg) = try_open(false)?;
+            Ok((sess, cfg, false))
+        }
+    }
 }
 
 struct NvencState {
     sess: SessionHandle,
     cfg: NvEncConfig,
+    two_pass: bool,
     fps: u32,
     kbps: u32,
     preset: u8,
@@ -999,7 +1031,7 @@ impl NvencEncoder {
             let chroma_modes: &[bool] = if want_444 && hevc { &[true, false] } else { &[false] };
             for &c444 in chroma_modes {
                 match init_session(api, device, w, h, fps, kbps, hevc, c444, preset) {
-                    Ok((sess, cfg)) => {
+                    Ok((sess, cfg, two_pass)) => {
                         let codec_guid = if hevc { NV_ENC_CODEC_HEVC_GUID } else { NV_ENC_CODEC_H264_GUID };
                         let buffer_fmt = if c444 { NV_ENC_BUFFER_FORMAT_AYUV } else { NV_ENC_BUFFER_FORMAT_NV12 };
                         let name = format!(
@@ -1009,7 +1041,7 @@ impl NvencEncoder {
                             if c444 { " 4:4:4" } else { "" },
                         );
                         super::log(format!(
-                            "nvenc: initialized {} {w}x{h}@{fps} {kbps} kbps (P{preset}{}, c444={c444})",
+                            "nvenc: initialized {} {w}x{h}@{fps} {kbps} kbps (P{preset}{}, c444={c444}, two_pass={two_pass})",
                             if hevc { "HEVC" } else { "H.264" },
                             if preset_locked { " pinned" } else { "" }
                         ));
@@ -1018,6 +1050,7 @@ impl NvencEncoder {
                             state: Mutex::new(NvencState {
                                 sess,
                                 cfg,
+                                two_pass,
                                 fps: fps.max(1),
                                 kbps,
                                 preset,
@@ -1073,7 +1106,7 @@ impl NvencEncoder {
     fn reconfigure(&self, st: &mut NvencState, preset: u8, fps: u32, kbps: u32) -> Result<()> {
         let reconf_fn =
             self.api.fns().nv_enc_reconfigure_encoder.context("nvEncReconfigureEncoder 缺失")?;
-        configure_codec(&mut st.cfg, self.hevc, self.chroma_444, fps, kbps);
+        configure_codec(&mut st.cfg, self.hevc, self.chroma_444, fps, kbps, st.two_pass);
         let mut reconf: NvEncReconfigureParams = unsafe { std::mem::zeroed() };
         reconf.version = NV_ENC_RECONFIGURE_PARAMS_VER;
         reconf.re_init_encode_params = build_init_params(

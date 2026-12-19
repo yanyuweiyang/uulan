@@ -560,6 +560,18 @@ where
                             on_event(EV_NOTICE, 0, 0, 0, 0, 0, uulan_core::session::input_blocked_notice(&app).as_bytes())
                         }
                         Event::Notice(text) => on_event(EV_NOTICE, 0, 0, 0, 0, 0, text.as_bytes()),
+                        Event::ClipboardRich { plain, .. } => {
+                            let _ = plain;
+                        }
+                        Event::PowerResult { message, .. } => {
+                            if !message.is_empty() {
+                                on_event(EV_NOTICE, 0, 0, 0, 0, 0, message.as_bytes());
+                            }
+                        }
+                        Event::InputFrozen(frozen) => {
+                            let msg = if frozen { "对方已暂停远程输入" } else { "对方已恢复远程输入" };
+                            on_event(EV_NOTICE, 0, 0, 0, 0, 0, msg.as_bytes());
+                        }
                         Event::SecureDesktop(false) | Event::InputBlocked(None) | Event::StreamTargets { .. } => {}
                     },
                     CombinedEvent::FileTransfer(json) => on_event(EV_TRANSFER, 0, 0, 0, 0, 0, json.as_bytes()),

@@ -109,8 +109,9 @@ pub(super) fn title_light() -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Btn {
     Tool(Tool),
-    /// Display tab: index into the host's display list.
+    /// Display tab: index into the host's display list, or `AllDisplays`.
     Display(usize),
+    AllDisplays,
     CapMin,
     CapMax,
     CapClose,
@@ -135,7 +136,7 @@ pub(super) type Placed = (Item, RECT, bool);
 
 /// A laid-out display tab.
 pub(super) struct TabPlaced {
-    k: usize,
+    btn: Btn,
     text: String,
     rc: RECT,
     current: bool,
@@ -204,6 +205,7 @@ fn menu_glyph(i: Icon) -> u16 {
         Icon::ExitFullscreen => 0xE73F, // BackToWindow
         Icon::Minimize => 0xE921,       // ChromeMinimize
         Icon::Disconnect => 0xE7E8,     // PowerButton
+        Icon::Power => 0xE7E8,          // PowerButton
     }
 }
 
@@ -495,7 +497,7 @@ impl Ui {
         if let Some((i, _, _)) = items.into_iter().find(|(_, rc, _)| inside(rc, x, y)) {
             return Some(i.btn);
         }
-        self.title_tabs(&text).0.into_iter().find(|t| inside(&t.rc, x, y)).map(|t| Btn::Display(t.k))
+        self.title_tabs(&text).0.into_iter().find(|t| inside(&t.rc, x, y)).map(|t| t.btn)
     }
 
     /// Display tabs after the host name in the title bar's text area, and where the status
@@ -515,13 +517,18 @@ impl Ui {
         let short = full > room;
         let (top, bottom) = ((6.0 * s) as i32, self.title_h() - (6.0 * s) as i32);
         let mut out = Vec::new();
-        for (k, t) in tabs.into_iter().enumerate() {
+        for t in tabs.into_iter() {
             let label = if short { t.short } else { t.label };
             let w = self.text_width(&label) + 2 * pad;
             if x + w > text.right {
                 break;
             }
-            out.push(TabPlaced { k, text: label, rc: RECT { left: x, top, right: x + w, bottom }, current: t.current });
+            let btn = match t.cmd {
+                Cmd::AllDisplays => Btn::AllDisplays,
+                Cmd::Display(k) => Btn::Display(k),
+                _ => continue,
+            };
+            out.push(TabPlaced { btn, text: label, rc: RECT { left: x, top, right: x + w, bottom }, current: t.current });
             x += w + gap;
         }
         (out, x + (10.0 * s) as i32)
@@ -550,6 +557,9 @@ impl Ui {
 
     fn title_status(&self) -> String {
         let mut t = String::new();
+        if self.host_frozen.get() {
+            t += "【远程输入已冻结】  ·  ";
+        }
         if self.game.get() {
             t += "游戏模式  ·  ";
         }
@@ -642,7 +652,7 @@ impl Ui {
                 text(hdc, &host, &trc, main_color, DT_LEFT | DT_END_ELLIPSIS);
                 let (tabs, status_left) = self.title_tabs(&trc);
                 for t in &tabs {
-                    let b = Some(Btn::Display(t.k));
+                    let b = Some(t.btn);
                     self.draw_tab(hdc, t, hover == b, press == b, pal);
                 }
                 let status = self.title_status();
@@ -722,6 +732,7 @@ impl Ui {
                 }
             }
             Btn::Display(k) => self.run_cmd(Cmd::Display(k)),
+            Btn::AllDisplays => self.run_cmd(Cmd::AllDisplays),
             Btn::CapMin => self.run_cmd(Cmd::Minimize),
             Btn::CapClose => self.run_cmd(Cmd::Disconnect),
             Btn::CapMax => unsafe {

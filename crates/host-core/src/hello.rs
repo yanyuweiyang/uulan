@@ -20,6 +20,8 @@ pub struct Hello {
     /// Trailer: stream extensions the viewer can take (`regions::CAP_REGIONS`, `CAP_TIERS`, `CAP_DUAL_ATLAS`, `CAP_444`).
     /// The HelloAck then ends with the ones granted.
     pub stream: Option<u32>,
+    /// Trailer: local extension capability bits (`CAP_ALL_DISPLAYS`..`CAP_FEC`).
+    pub ext_flags: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +52,7 @@ impl Hello {
             _ => None,
         };
         let stream = r.u32();
+        let ext_flags = r.u32().unwrap_or(0);
         Ok(Hello {
             version,
             req: (w as u32, h as u32),
@@ -62,6 +65,7 @@ impl Hello {
             viewport,
             screen,
             stream,
+            ext_flags,
         })
     }
 
@@ -97,11 +101,16 @@ impl Hello {
         w.u16(vp.0 as u16).u16(vp.1 as u16);
         if let Some((sw, sh, sc)) = self.screen {
             w.u16(sw).u16(sh).u16(sc);
-        } else if self.stream.is_some() {
+        } else if self.stream.is_some() || self.ext_flags != 0 {
             w.u16(0).u16(0).u16(0);
         }
         if let Some(s) = self.stream {
             w.u32(s);
+        } else if self.ext_flags != 0 {
+            w.u32(0);
+        }
+        if self.ext_flags != 0 {
+            w.u32(self.ext_flags);
         }
         w.0
     }
@@ -201,8 +210,11 @@ mod tests {
             viewport: Some((1280, 720)),
             screen: Some((2560, 1440, 200)),
             stream: None,
+            ext_flags: 0,
         };
         assert_eq!(Hello::parse(&h.encode()), Ok(h.clone()));
+        let ext = Hello { ext_flags: EXT_CAPS_VIEWER, ..h.clone() };
+        assert_eq!(Hello::parse(&ext.encode()), Ok(Hello { stream: Some(0), ..ext }));
         // The stream trailer, with and without a screen.
         use uulan_core::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
         for screen in [None, Some((2560, 1440, 200))] {

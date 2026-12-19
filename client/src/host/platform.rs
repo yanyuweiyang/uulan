@@ -35,6 +35,16 @@ impl Host for WinHost {
 
     fn caps(&self) -> u32 {
         legacy_caps(OS_WINDOWS)
+            | CAP_ALL_DISPLAYS
+            | CAP_POWER_CTL
+            | CAP_CLIP_RICH
+            | CAP_FILE_MGMT
+            | CAP_HOST_HUD
+            | CAP_FEC
+    }
+
+    fn primary_mac(&self) -> Option<[u8; 6]> {
+        crate::discovery::primary_mac()
     }
 
     fn name(&self) -> String {
@@ -81,23 +91,68 @@ impl Host for WinHost {
                 Err(e) => log(format!("no monitor, and no virtual one: {e:#}")),
             }
         }
-        let chosen = match &virtual_display {
-            Some(_) => all.iter().find(|d| d.virt).cloned(),
-            None => None,
-        }
-        .or_else(|| displays::choose(&all, req.display_id));
+        let composite = (virtual_display.is_none() && req.display_id == ALL_DISPLAYS && all.len() > 1)
+            .then(|| displays::CompositeLayout::compute(&all))
+            .flatten();
+        let chosen = if let Some(ref layout) = composite {
+            let primary = all.iter().find(|d| d.main).or_else(|| all.first());
+            Some(Display {
+                id: ALL_DISPLAYS,
+                name: format!("全部屏幕（{}）", layout.monitors.len()),
+                device: "ALL_DISPLAYS".into(),
+                rect: layout.virtual_rect,
+                main: true,
+                vendor: primary.map_or(0, |d| d.vendor),
+                adapter: primary.map(|d| d.adapter.clone()).unwrap_or_default(),
+                virt: false,
+            })
+        } else {
+            match &virtual_display {
+                Some(_) => all.iter().find(|d| d.virt).cloned(),
+                None => None,
+            }
+            .or_else(|| displays::choose(&all, req.display_id))
+        };
         let Some(display) = chosen else {
             log("no display to capture");
             return Err(Refusal { status: 3, why: reason::NO_DISPLAY.into() });
         };
         let l = link.clone();
         let inj = Arc::new(Injector::new(display.rect, Box::new(move |app: Option<&str>| l.input_blocked(app))));
+        if let Some(ref layout) = composite {
+            inj.set_composite(layout.clone());
+        }
+        let hud = Arc::new(Mutex::new(None));
+        if should_show_hud() {
+            let inj_hud = inj.clone();
+            let link_hud = link.clone();
+            let link_disc = link.clone();
+            let opts = super::hud::Options {
+                peer: "远程控制中".into(),
+                on_toggle_freeze: Arc::new(move || {
+                    let now = !inj_hud.is_frozen();
+                    inj_hud.set_frozen(now);
+                    link_hud.input_frozen(now);
+                    log(if now { "host HUD: remote input frozen" } else { "host HUD: remote input resumed" });
+                    now
+                }),
+                on_disconnect: Arc::new(move || {
+                    link_disc.disconnect();
+                }),
+            };
+            match super::hud::Hud::start(opts) {
+                Ok(h) => *hud.lock().unwrap() = Some(h),
+                Err(e) => log(format!("host hud unavailable: {e:#}")),
+            }
+        }
         Ok(Box::new(WinSession {
             link,
             all,
             home: display,
+            composite,
             want,
             input: inj,
+            hud,
             video: Mutex::new(None),
             virtual_display: Mutex::new(virtual_display),
             awake: Mutex::new(awake),
@@ -131,9 +186,11 @@ struct WinSession {
     all: Vec<Display>,
     /// The monitor picked at Hello, streamed again when 熄屏 ends.
     home: Display,
+    composite: Option<displays::CompositeLayout>,
     /// The virtual monitor this viewer wants (its screen).
     want: super::vdisplay::Spec,
     input: Arc<Injector>,
+    hud: Arc<Mutex<Option<super::hud::Hud>>>,
     video: Mutex<Option<Arc<VideoCtl>>>,
     /// The virtual monitor this session streams, let go when it stops.
     virtual_display: Mutex<Option<super::vdisplay::Hold>>,
@@ -176,10 +233,10 @@ impl HostSession for WinSession {
         });
         let (tx, rx) = sync_channel(1);
         {
-            let (ctl, display) = (ctl.clone(), self.home.clone());
+            let (ctl, display, composite) = (ctl.clone(), self.home.clone(), self.composite.clone());
             std::thread::Builder::new()
                 .name("host-video".into())
-                .spawn(move || video_main(ctl, display, spec, out, tx))?;
+                .spawn(move || video_main(ctl, display, composite, spec, out, tx))?;
         }
         rx.recv().unwrap_or_else(|_| Err(reason::err(reason::VIDEO_THREAD_DIED))).map_err(|e| {
             if e.is::<SecureDesktop>() {
@@ -232,6 +289,7 @@ impl HostSession for WinSession {
             home: self.home.clone(),
             want: self.want,
             input: self.input.clone(),
+            hud: self.hud.clone(),
             video: self.video.lock().unwrap().clone(),
         }))
     }
@@ -240,10 +298,26 @@ impl HostSession for WinSession {
         super::copied_files()
     }
 
+    fn power_action(&self, action: u8) -> Result<String, String> {
+        match super::power::prepare_power_action(action) {
+            Ok((msg, delayed)) => {
+                if let Some(job) = delayed {
+                    let _ = std::thread::Builder::new().name("host-power".into()).spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        job();
+                    });
+                }
+                Ok(msg.to_string())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn stop(&self) {
         if let Some(v) = self.video.lock().unwrap().as_ref() {
             v.stop.store(true, Relaxed);
         }
+        drop(self.hud.lock().unwrap().take());
         drop(self.virtual_display.lock().unwrap().take());
         drop(self.awake.lock().unwrap().take());
         drop(self.pointer.lock().unwrap().take());
@@ -304,6 +378,12 @@ impl uulan_host_core::Clipboard for WinClipboard {
     fn apply_text(&self, text: String) {
         self.0.apply(text);
     }
+    fn apply_html(&self, plain: String, html: Vec<u8>) {
+        self.0.apply_rich(CLIP_HTML, plain, html);
+    }
+    fn apply_rtf(&self, plain: String, rtf: Vec<u8>) {
+        self.0.apply_rich(CLIP_RTF, plain, rtf);
+    }
     fn offer_files(&self, clip: ClipFiles, link: LinkSource) {
         self.0.offer_files(clip, crate::win::clipfiles::ClipLink::Dynamic(link));
     }
@@ -332,15 +412,27 @@ struct WinPrivacy {
     home: Display,
     want: super::vdisplay::Spec,
     input: Arc<Injector>,
+    hud: Arc<Mutex<Option<super::hud::Hud>>>,
     video: Option<Arc<VideoCtl>>,
 }
 
 impl WinPrivacy {
-    /// The session goes on with monitor `d`: input lands on it, the video thread captures it.
-    fn switch_display(&self, d: Display) {
-        self.input.set_rect(d.rect);
+    fn update_hud(&self) {
+        let hide = self.overlay.is_some() || self.dark.is_some();
+        if let Some(h) = self.hud.lock().unwrap().as_ref() {
+            h.set_hidden(hide);
+        }
+    }
+
+    /// The session goes on with monitor `d` (or composite layout): input lands on it, video captures it.
+    fn switch_display(&self, d: Display, composite: Option<displays::CompositeLayout>) {
+        if let Some(ref layout) = composite {
+            self.input.set_composite(layout.clone());
+        } else {
+            self.input.set_rect(d.rect);
+        }
         if let Some(v) = &self.video {
-            *v.switch_to.lock().unwrap() = Some(d);
+            *v.switch_to.lock().unwrap() = Some((d, composite));
         }
     }
 }
@@ -350,11 +442,13 @@ impl Privacy for WinPrivacy {
         if self.overlay.is_none() {
             self.overlay = Some(super::privacy::Overlay::start(super::privacy::Options { image, on_hotkey })?);
         }
+        self.update_hud();
         Ok(self.overlay.as_ref().map(|o| o.how()).unwrap_or_default())
     }
 
     fn uncover(&mut self) {
         self.overlay = None;
+        self.update_hud();
     }
 
     fn set_image(&mut self, image: Option<Vec<u8>>) {
@@ -370,16 +464,46 @@ impl Privacy for WinPrivacy {
         };
         let (d, virt) = super::display_off::Dark::start(spec)?;
         self.dark = Some(d);
-        self.switch_display(virt);
+        self.update_hud();
+        self.switch_display(virt, None);
         Ok(())
     }
 
     fn displays_on(&mut self) {
         if let Some(d) = self.dark.take() {
             if let Some(back) = d.end(&self.home) {
-                self.switch_display(back);
+                if self.home.id == ALL_DISPLAYS {
+                    let all = displays::all();
+                    if let Some(layout) = (all.len() > 1).then(|| displays::CompositeLayout::compute(&all)).flatten() {
+                        let primary = all.iter().find(|d| d.main).or_else(|| all.first());
+                        let synth = Display {
+                            id: ALL_DISPLAYS,
+                            name: format!("全部屏幕（{}）", layout.monitors.len()),
+                            device: "ALL_DISPLAYS".into(),
+                            rect: layout.virtual_rect,
+                            main: true,
+                            vendor: primary.map_or(0, |d| d.vendor),
+                            adapter: primary.map(|d| d.adapter.clone()).unwrap_or_default(),
+                            virt: false,
+                        };
+                        self.switch_display(synth, Some(layout));
+                    } else {
+                        self.switch_display(back, None);
+                    }
+                } else {
+                    self.switch_display(back, None);
+                }
             }
+            self.update_hud();
         }
+    }
+}
+
+fn should_show_hud() -> bool {
+    if super::system_mode() {
+        super::service::user_config().map_or(true, |c| c.host.show_hud)
+    } else {
+        crate::config::Config::load().host.show_hud
     }
 }
 
@@ -432,7 +556,7 @@ struct VideoCtl {
     rate_changed: AtomicBool,
     resize: Mutex<Option<Resize>>,
     /// 熄屏 moved the session to another monitor: the video thread rebuilds its pipeline on it.
-    switch_to: Mutex<Option<Display>>,
+    switch_to: Mutex<Option<(Display, Option<displays::CompositeLayout>)>>,
     info: Mutex<VideoInfo>,
     enc_stats: Arc<EncStats>,
     /// Pictures offered to the encoder at the stream's frame rate: the ones it took, and the
@@ -525,11 +649,20 @@ struct Setup<'a> {
 }
 
 impl Setup<'_> {
-    /// Opens capture and an encoder for `display`. `rate`: frame rate and bitrate to use, None
-    /// for the session's starting ones.
-    fn open(&self, display: &Display, viewport: Option<(u32, u32)>, rate: Option<(u32, u32)>) -> Result<Pipeline> {
+    /// Opens capture and an encoder for `display` (or composite layout). `rate`: frame rate and
+    /// bitrate to use, None for the session's starting ones.
+    fn open(
+        &self,
+        display: &Display,
+        composite: Option<&displays::CompositeLayout>,
+        viewport: Option<(u32, u32)>,
+        rate: Option<(u32, u32)>,
+    ) -> Result<Pipeline> {
         let t0 = Instant::now();
-        let mut cap = Capture::new(display)?;
+        let mut cap = match composite {
+            Some(layout) => Capture::new_composite(layout)?,
+            None => Capture::new(display)?,
+        };
         cap.cursor_in_video = self.spec.cursor_in_video;
         let t1 = Instant::now();
         let mut software = cap.software;
@@ -585,7 +718,14 @@ fn info_of(cap: &Capture, enc: &Encoder, base: (u32, u32), size: (u32, u32)) -> 
     }
 }
 
-fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: FrameOut, init: SyncSender<Result<()>>) {
+fn video_main(
+    ctl: Arc<VideoCtl>,
+    display: Display,
+    composite: Option<displays::CompositeLayout>,
+    spec: VideoSpec,
+    frames: FrameOut,
+    init: SyncSender<Result<()>>,
+) {
     // Declared first, so it is released last: after the encoder and the capture below.
     let (_gate, waited) = PipelineGate::acquire(Duration::from_secs(3));
     let _com = crate::win::ComGuard::init();
@@ -604,7 +744,7 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
     let next_id = Arc::new(AtomicU32::new(1));
     let out: Output = Arc::new(move |e: Encoded| frames.send_frame(e.data, e.key, e.capture_us, now_us(), e.id));
     let setup = Setup { ctl: &ctl, spec: &spec, next_id: next_id.clone(), out };
-    let (cap, enc, base, cur, ms) = match setup.open(&display, spec.viewport, None) {
+    let (cap, enc, base, cur, ms) = match setup.open(&display, composite.as_ref(), spec.viewport, None) {
         Ok(x) => x,
         Err(e) => {
             let _ = init.send(Err(e));
@@ -626,9 +766,9 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
     let mut current = (display.device.clone(), display.virt);
     loop {
         let c = cap.as_mut().unwrap();
-        let mut to = match video_loop(&ctl, c, &mut enc, &mut cur, &setup) {
+        let (mut to, mut to_comp) = match video_loop(&ctl, c, &mut enc, &mut cur, &setup) {
             Ok(None) => break,
-            Ok(Some(d)) => d,
+            Ok(Some(x)) => x,
             Err(e) => {
                 log(format!("video pipeline stopped: {e:#}"));
                 ctl.link.fail(format!("video pipeline: {e:#}"), reason::for_viewer(&e, "推流中途"));
@@ -636,7 +776,7 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
             }
         };
         // The same monitor (same GDI name, virtual flag and size): capture picks it up again.
-        if to.device == current.0 && to.virt == current.1 && (to.width(), to.height()) == c.native {
+        if to_comp.is_none() && to.device == current.0 && to.virt == current.1 && (to.width(), to.height()) == c.native {
             continue;
         }
         current = (to.device.clone(), to.virt);
@@ -651,15 +791,16 @@ fn video_main(ctl: Arc<VideoCtl>, display: Display, spec: VideoSpec, frames: Fra
         let mut tries = 0u32;
         let switched = loop {
             tries += 1;
-            match setup.open(&to, None, rate) {
+            match setup.open(&to, to_comp.as_ref(), None, rate) {
                 Ok(x) => break Ok(x),
                 Err(e) if !ctl.stopped() && Instant::now() < deadline => {
                     if tries == 1 {
                         log(format!("video pipeline for {} waiting for display ({e:#})", to.name));
                     }
                     std::thread::sleep(Duration::from_millis(250));
-                    if let Some(newer) = ctl.switch_to.lock().unwrap().take() {
+                    if let Some((newer, newer_comp)) = ctl.switch_to.lock().unwrap().take() {
                         to = newer;
+                        to_comp = newer_comp;
                         current = (to.device.clone(), to.virt);
                     }
                 }
@@ -704,15 +845,17 @@ fn video_loop(
     enc_slot: &mut Option<Encoder>,
     cur: &mut (u32, u32),
     setup: &Setup,
-) -> Result<Option<Display>> {
+) -> Result<Option<(Display, Option<displays::CompositeLayout>)>> {
     let mut pending: Option<u64> = None;
     // The pending picture was due, but the encoder had no room for it.
     let mut pending_blocked = false;
     let mut next_due = Instant::now();
     let mut cold_snapshot_tried = false;
+    let mut refine_armed = false;
+    let mut last_motion_submit: Option<Instant> = None;
     while !ctl.stopped() {
-        if let Some(d) = ctl.switch_to.lock().unwrap().take() {
-            return Ok(Some(d));
+        if let Some(sw) = ctl.switch_to.lock().unwrap().take() {
+            return Ok(Some(sw));
         }
         let (hevc, software) = enc_slot.as_ref().map_or((false, cap.software), |e| (e.hevc, e.software || cap.software));
         // The engine resized the stream: re-create the encoder at the new size, frame ids going on.
@@ -816,6 +959,18 @@ fn video_loop(
                 pending = Some(now_us());
             }
         }
+        if let Some(err) = enc.take_error() {
+            return Err(anyhow::anyhow!(err));
+        }
+        if pending.is_none()
+            && refine_armed
+            && cap.has_image()
+            && last_motion_submit.is_some_and(|t| t.elapsed() >= Duration::from_millis(110))
+        {
+            // One extra P-frame once the desktop goes still sharpens compressed motion text.
+            refine_armed = false;
+            pending = Some(now_us());
+        }
         if let Some(t) = pending.filter(|_| Instant::now() >= next_due) {
             if !enc.wait_ready(Duration::from_millis(2)) {
                 pending_blocked = true;
@@ -887,6 +1042,10 @@ fn video_loop(
                     None => enc.submit_nv12(cap.convert_cpu(cur.0, cur.1)?, t)?,
                 }
                 ctl.captured.fetch_add(1, Relaxed);
+                if got.is_some() {
+                    refine_armed = true;
+                    last_motion_submit = Some(Instant::now());
+                }
                 pending = None;
                 pending_blocked = false;
                 // Counted from the start of this picture: from its end, an encoder that works on

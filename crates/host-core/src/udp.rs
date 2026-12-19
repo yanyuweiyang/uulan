@@ -12,11 +12,12 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::rc::Rc;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 const VIDEO_HEADER: usize = 24;
+const FEC_HEADER: usize = 28;
 const HISTORY: usize = 32;
 pub const DEFAULT_PACE_MBPS: u64 = 750;
 /// The Mac encoders hold new captures while more than this waits to be sent ([`Udp::backlog_us`];
@@ -72,8 +73,49 @@ pub struct Stats {
     pub retransmits: AtomicU64,
     /// NACKed fragments not resent because they just went out (RTX_DEDUPE_US, RTX_DEDUPE_MAX_US).
     pub retx_deduped: AtomicU64,
+    pub fec_sent: AtomicU64,
     pub send_errors: AtomicU64,
     pub cap_to_tx_sum_us: AtomicU64,
+    last_err_log_us: AtomicU64,
+}
+
+struct PendingMouse<H> {
+    abs: Option<(u32, u16, u16, H)>,
+    rel: Option<(u32, i32, i32, H)>,
+}
+
+impl<H> Default for PendingMouse<H> {
+    fn default() -> Self {
+        Self { abs: None, rel: None }
+    }
+}
+
+impl<H> PendingMouse<H> {
+    fn set_abs(&mut self, token: u32, x: u16, y: u16, h: H) {
+        self.abs = Some((token, x, y, h));
+    }
+
+    fn add_rel(&mut self, token: u32, dx: i16, dy: i16, h: H) {
+        match &mut self.rel {
+            Some((tok, ax, ay, cur_h)) if *tok == token => {
+                *ax = ax.saturating_add(dx as i32);
+                *ay = ay.saturating_add(dy as i32);
+                *cur_h = h;
+            }
+            _ => {
+                self.rel = Some((token, dx as i32, dy as i32, h));
+            }
+        }
+    }
+
+    fn take(&mut self) -> (Option<(u32, u16, u16, H)>, Option<(u32, i32, i32, H)>) {
+        (self.abs.take(), self.rel.take())
+    }
+
+    fn clear(&mut self) {
+        self.abs = None;
+        self.rel = None;
+    }
 }
 
 /// What the sender did since the last `take_interval` (the metrics tick).
@@ -105,6 +147,8 @@ pub struct Udp {
     peer: RwLock<Peer>,
     q: Mutex<Queues>,
     cv: Condvar,
+    mouse_in: Mutex<PendingMouse<Arc<Handlers>>>,
+    mouse_cv: Condvar,
     backlog: AtomicI64,
     pace_mbps: AtomicU64,
     /// The smallest round trip in the viewer's last report (0: none yet).
@@ -112,6 +156,8 @@ pub struct Udp {
     audio_seq: AtomicU64,
     /// The session's viewer asked for small video packets (T_SMALL_PACKETS).
     small: AtomicBool,
+    /// Adaptive XOR FEC parity group size (0 = disabled, 2..=16 = fragments per parity packet).
+    fec_group: AtomicU8,
     /// `close`d: the threads end (tests; a real host keeps its socket for the process).
     closed: AtomicBool,
     pub stats: Stats,
@@ -164,11 +210,14 @@ impl Udp {
             peer: RwLock::new(Peer::default()),
             q: Mutex::new(Queues::default()),
             cv: Condvar::new(),
+            mouse_in: Mutex::new(PendingMouse::default()),
+            mouse_cv: Condvar::new(),
             backlog: AtomicI64::new(0),
             pace_mbps: AtomicU64::new(DEFAULT_PACE_MBPS),
             rtt_us: AtomicU64::new(0),
             audio_seq: AtomicU64::new(0),
             small: AtomicBool::new(false),
+            fec_group: AtomicU8::new(0),
             closed: AtomicBool::new(false),
             stats: Stats::default(),
             samplers: Mutex::new(Samplers::default()),
@@ -187,6 +236,11 @@ impl Udp {
             .unwrap();
         let me = self.clone();
         std::thread::Builder::new()
+            .name("host-udp-input".into())
+            .spawn(move || me.input_loop())
+            .unwrap();
+        let me = self.clone();
+        std::thread::Builder::new()
             .name("host-udp-tx".into())
             .spawn(move || {
                 raise_priority();
@@ -199,6 +253,7 @@ impl Udp {
     pub fn close(&self) {
         self.closed.store(true, Relaxed);
         self.wake();
+        self.mouse_cv.notify_all();
         // Unblock recv_from with a datagram to ourselves.
         if let Ok(s) = UdpSocket::bind(("127.0.0.1", 0)) {
             let _ = s.send_to(&[0], ("127.0.0.1", self.port));
@@ -218,9 +273,18 @@ impl Udp {
                 handlers: Some(Arc::new(h)),
             };
         }
+        self.mouse_in.lock().unwrap().clear();
         self.small.store(false, Relaxed);
+        self.fec_group.store(0, Relaxed);
+        self.pace_mbps.store(DEFAULT_PACE_MBPS, Relaxed);
         self.rtt_us.store(0, Relaxed);
         self.reset_queues();
+    }
+
+    pub fn set_fec_group(&self, token: u32, group: u8) {
+        if self.peer.read().unwrap().token == token {
+            self.fec_group.store(group, Relaxed);
+        }
     }
 
     /// T_SMALL_PACKETS of session `token`: for the frames from here on (one already sent keeps
@@ -239,6 +303,10 @@ impl Udp {
             }
             *p = Peer::default();
         }
+        self.mouse_in.lock().unwrap().clear();
+        self.small.store(false, Relaxed);
+        self.fec_group.store(0, Relaxed);
+        self.pace_mbps.store(DEFAULT_PACE_MBPS, Relaxed);
         self.reset_queues();
     }
 
@@ -330,6 +398,44 @@ impl Udp {
         self.cv.notify_one();
     }
 
+    fn input_loop(&self) {
+        loop {
+            let (abs, rel) = {
+                let mut m = self.mouse_in.lock().unwrap();
+                while m.abs.is_none() && m.rel.is_none() {
+                    if self.closed.load(Relaxed) {
+                        return;
+                    }
+                    m = self.mouse_cv.wait(m).unwrap();
+                }
+                if self.closed.load(Relaxed) {
+                    return;
+                }
+                m.take()
+            };
+            let cur = self.peer.read().unwrap().token;
+            if cur == 0 {
+                continue;
+            }
+            if let Some((tok, x, y, h)) = abs {
+                if tok == cur {
+                    (h.mouse_move)(x, y);
+                }
+            }
+            if let Some((tok, mut dx, mut dy, h)) = rel {
+                if tok == cur {
+                    while dx != 0 || dy != 0 {
+                        let step_x = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                        let step_y = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                        (h.mouse_rel)(step_x, step_y);
+                        dx -= step_x as i32;
+                        dy -= step_y as i32;
+                    }
+                }
+            }
+        }
+    }
+
     fn recv_loop(&self) {
         let mut buf = [0u8; 2048];
         loop {
@@ -389,14 +495,18 @@ impl Udp {
                     pr.last_mouse_seq = seq;
                 }
                 if let Some(h) = handlers {
-                    (h.mouse_move)(x, y);
+                    let mut m = self.mouse_in.lock().unwrap();
+                    m.set_abs(cur, x, y, h);
+                    self.mouse_cv.notify_one();
                 }
             }
             U_MOUSE_REL => {
                 // Deltas add up: never drop these as "old".
                 let (Some(_), Some(dx), Some(dy)) = (r.u32(), r.u16(), r.u16()) else { return };
                 if let Some(h) = handlers {
-                    (h.mouse_rel)(dx as i16, dy as i16);
+                    let mut m = self.mouse_in.lock().unwrap();
+                    m.add_rel(cur, dx as i16, dy as i16, h);
+                    self.mouse_cv.notify_one();
                 }
             }
             U_NACK => {
@@ -445,14 +555,30 @@ impl Udp {
     }
 
     fn send_raw(&self, pkt: &[u8], to: SocketAddr) {
+        let mut last_err = None;
         for attempt in 0..4 {
             match self.sock.send_to(pkt, to) {
                 Ok(_) => return,
-                Err(e) if attempt < 3 && send_buffer_full(&e) => std::thread::sleep(Duration::from_micros(50)),
-                Err(_) => break,
+                Err(e) if attempt < 3 && send_buffer_full(&e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
             }
         }
-        self.stats.send_errors.fetch_add(1, Relaxed);
+        let total = self.stats.send_errors.fetch_add(1, Relaxed) + 1;
+        let now = now_us();
+        let prev = self.stats.last_err_log_us.load(Relaxed);
+        if now.saturating_sub(prev) >= 2_000_000
+            && self.stats.last_err_log_us.compare_exchange(prev, now, Relaxed, Relaxed).is_ok()
+        {
+            if let Some(err) = last_err {
+                log(format!("udp send_to {to} failed: {err} (total send_errors={total})"));
+            }
+        }
     }
 }
 
@@ -501,6 +627,25 @@ struct Entry {
     rtx_at: Vec<Cell<u64>>,
 }
 
+/// Pops the next video job, jumping ahead ONLY to a newer full-screen keyframe
+/// (`VIDEO_F_KEY && !VIDEO_F_REGION`) so HEVC region-update chains are never corrupted.
+fn pop_next_video(q: &mut VecDeque<VideoJob>, backlog: &AtomicI64) -> Option<VideoJob> {
+    if let Some(pos) = q.iter().rposition(|j| j.flags & VIDEO_F_KEY != 0 && j.flags & VIDEO_F_REGION == 0) {
+        if pos > 0 {
+            let mut dropped = 0i64;
+            for _ in 0..pos {
+                if let Some(old) = q.pop_front() {
+                    dropped += old.data.len() as i64;
+                }
+            }
+            if dropped > 0 {
+                backlog.fetch_sub(dropped, Relaxed);
+            }
+        }
+    }
+    q.pop_front()
+}
+
 /// State owned by the send thread.
 struct Sender {
     udp: Arc<Udp>,
@@ -512,6 +657,7 @@ struct Sender {
     pace_next: Option<Instant>,
     mbps: u64,
     scratch: Vec<u8>,
+    fec_scratch: Vec<u8>,
 }
 
 impl Sender {
@@ -526,6 +672,7 @@ impl Sender {
             pace_next: None,
             mbps: DEFAULT_PACE_MBPS,
             scratch: vec![0u8; VIDEO_HEADER + MAX_PAYLOAD],
+            fec_scratch: vec![0u8; FEC_HEADER + MAX_PAYLOAD],
         }
     }
 
@@ -545,7 +692,7 @@ impl Sender {
                 }
                 has_high = !q.nacks.is_empty() || !q.audio.is_empty();
                 if !has_high {
-                    video = q.video.pop_front();
+                    video = pop_next_video(&mut q.video, &self.udp.backlog);
                 }
                 if !has_high && video.is_none() {
                     // Idle: wait for work or the next heartbeat.
@@ -730,6 +877,11 @@ impl Sender {
             }
         }
         let paced = count > 16;
+        let fec_group = {
+            let g = self.udp.fec_group.load(Relaxed);
+            if g >= 2 && count >= 2 { g.min(16) as usize } else { 0 }
+        };
+        let pkt_flags = e.flags | if e.unit == SMALL_PAYLOAD { VIDEO_F_SMALL } else { 0 };
         let mut unsent = total;
         for i in 0..count {
             let len = self.send_fragment(&e, i, to);
@@ -737,6 +889,48 @@ impl Sender {
             let payload = (len - VIDEO_HEADER) as i64;
             unsent -= payload;
             self.udp.backlog.fetch_sub(payload, Relaxed);
+            if fec_group >= 2 && ((i + 1) % fec_group == 0 || i + 1 == count) {
+                let gstart = (i / fec_group) * fec_group;
+                let gend = i + 1;
+                let gsize = gend - gstart;
+                if gsize >= 2 {
+                    let mut max_len = 0usize;
+                    let mut xor_len = 0u16;
+                    for j in gstart..gend {
+                        let s = j * e.unit;
+                        let flen = (s + e.unit).min(e.data.len()).saturating_sub(s);
+                        xor_len ^= flen as u16;
+                        max_len = max_len.max(flen);
+                    }
+                    let fs = &mut self.fec_scratch;
+                    fs[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+                    fs[2] = U_VIDEO_FEC;
+                    fs[3] = pkt_flags; // preserves VIDEO_F_KEY | VIDEO_F_SMALL | VIDEO_F_REGION
+                    fs[4..8].copy_from_slice(&e.token.to_le_bytes());
+                    fs[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
+                    fs[12..14].copy_from_slice(&(count as u16).to_le_bytes());
+                    fs[14..16].copy_from_slice(&(gstart as u16).to_le_bytes());
+                    fs[16] = gsize as u8;
+                    fs[17] = 0;
+                    fs[18..20].copy_from_slice(&xor_len.to_le_bytes());
+                    fs[20..28].copy_from_slice(&e.capture_us.to_le_bytes());
+                    fs[FEC_HEADER..FEC_HEADER + max_len].fill(0);
+                    for j in gstart..gend {
+                        let s = j * e.unit;
+                        let end = (s + e.unit).min(e.data.len());
+                        let src = &e.data[s..end];
+                        for (d, &b) in fs[FEC_HEADER..FEC_HEADER + src.len()].iter_mut().zip(src) {
+                            *d ^= b;
+                        }
+                    }
+                    let flen = FEC_HEADER + max_len;
+                    let pkt = std::mem::take(&mut self.fec_scratch);
+                    self.udp.send_raw(&pkt[..flen], to);
+                    self.fec_scratch = pkt;
+                    self.udp.stats.fec_sent.fetch_add(1, Relaxed);
+                    self.charge(flen + 42, paced && i + 1 < count);
+                }
+            }
             if paced {
                 if (i + 1) % 4 == 0 && i + 1 < count {
                     let has_high = {
@@ -849,6 +1043,102 @@ mod tests {
         assert_eq!(ask(), 1, "a full link: the first copy is still on its way");
         std::thread::sleep(Duration::from_millis(260));
         assert_eq!(ask(), 1, "a round trip later it is lost");
+        udp.close();
+    }
+
+    #[test]
+    fn pending_mouse_coalesces_abs_and_accumulates_rel() {
+        let mut m = PendingMouse::default();
+        m.set_abs(1, 100, 200, ());
+        m.set_abs(1, 300, 400, ());
+        m.add_rel(1, 5, -3, ());
+        m.add_rel(1, 10, 7, ());
+        let (abs, rel) = m.take();
+        assert_eq!(abs, Some((1, 300, 400, ())));
+        assert_eq!(rel, Some((1, 15, 4, ())));
+        m.add_rel(1, 9, 9, ());
+        m.add_rel(2, 1, 2, ());
+        assert_eq!(m.take().1, Some((2, 1, 2, ())));
+        m.set_abs(2, 50, 60, ());
+        m.clear();
+        assert_eq!(m.take(), (None, None));
+    }
+
+    #[test]
+    fn pop_next_video_prunes_to_full_keyframe_but_keeps_region_frames() {
+        let job = |id: u32, flags: u8, len: usize| VideoJob {
+            data: vec![0u8; len],
+            flags,
+            capture_us: id as u64 * 1000,
+            encode_done_us: 0,
+            frame_id: id,
+            token: 1,
+        };
+        let mut q = VecDeque::from([
+            job(1, 0, 100),
+            job(2, VIDEO_F_KEY | VIDEO_F_REGION, 200),
+            job(3, VIDEO_F_KEY, 500),
+            job(4, VIDEO_F_REGION, 50),
+        ]);
+        let backlog = AtomicI64::new(850);
+        let first = pop_next_video(&mut q, &backlog).unwrap();
+        assert_eq!(first.frame_id, 3);
+        assert_eq!(backlog.load(Relaxed), 550);
+        let second = pop_next_video(&mut q, &backlog).unwrap();
+        assert_eq!(second.frame_id, 4);
+
+        // Region frame with VIDEO_F_KEY must NOT trigger keyframe-jump pruning.
+        let mut q2 = VecDeque::from([
+            job(10, VIDEO_F_REGION, 100),
+            job(11, VIDEO_F_KEY | VIDEO_F_REGION, 200),
+        ]);
+        let b2 = AtomicI64::new(300);
+        assert_eq!(pop_next_video(&mut q2, &b2).unwrap().frame_id, 10);
+        assert_eq!(b2.load(Relaxed), 300);
+    }
+
+    #[test]
+    fn fec_packet_propagates_region_flag_and_resets_on_new_session() {
+        const TOKEN: u32 = 9;
+        let udp = Udp::bind(0).unwrap();
+        udp.start();
+        let h = || Handlers {
+            ready: Box::new(|| {}),
+            mouse_move: Box::new(|_, _| {}),
+            mouse_rel: Box::new(|_, _| {}),
+            telemetry: Box::new(|_| {}),
+        };
+        udp.begin_session(TOKEN, Ipv4Addr::LOCALHOST, false, h());
+        let viewer = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        viewer.connect(("127.0.0.1", udp.port)).unwrap();
+        viewer.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut w = Writer::with_capacity(8);
+        w.udp_header(U_HELLO, 0, TOKEN);
+        viewer.send(&w.0).unwrap();
+        let t = Instant::now();
+        while udp.target().0.is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        udp.set_fec_group(TOKEN, 2);
+        udp.send_frame(vec![0x5A; MAX_PAYLOAD * 2 + 50], VIDEO_F_REGION, now_us(), 0, 1, TOKEN);
+        let mut saw_fec_region = false;
+        let mut buf = [0u8; 2048];
+        let end = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < end {
+            if let Ok(n) = viewer.recv(&mut buf) {
+                if n >= FEC_HEADER && buf[2] == U_VIDEO_FEC {
+                    saw_fec_region |= buf[3] & VIDEO_F_REGION != 0;
+                }
+            } else {
+                break;
+            }
+        }
+        assert!(saw_fec_region, "expected U_VIDEO_FEC with VIDEO_F_REGION");
+        udp.end_session(TOKEN);
+        assert_eq!(udp.fec_group.load(Relaxed), 0);
+        udp.begin_session(TOKEN + 1, Ipv4Addr::LOCALHOST, false, h());
+        assert_eq!(udp.fec_group.load(Relaxed), 0);
         udp.close();
     }
 }

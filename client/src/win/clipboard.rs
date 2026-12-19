@@ -1,20 +1,195 @@
 //! Windows clipboard access: plain text (CF_UNICODETEXT) and, for copy-paste of files, a file
 //! list (CF_HDROP).
 
+use std::sync::OnceLock;
+use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
-/// The clipboard may be held by another app for a moment: retry briefly.
-unsafe fn open(hwnd: HWND) -> bool {
-    for _ in 0..10 {
+fn cf_html() -> u32 {
+    static F: OnceLock<u32> = OnceLock::new();
+    *F.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("HTML Format")) })
+}
+
+fn cf_rtf() -> u32 {
+    static F: OnceLock<u32> = OnceLock::new();
+    *F.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("Rich Text Format")) })
+}
+
+/// Clipboard must already be open.
+unsafe fn read_unicode_open() -> Option<String> {
+    if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() {
+        return None;
+    }
+    let h = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
+    let g = HGLOBAL(h.0);
+    let max_units = (GlobalSize(g) / 2).min(4 << 20);
+    let p = GlobalLock(g) as *const u16;
+    if p.is_null() {
+        return None;
+    }
+    let mut n = 0usize;
+    while n < max_units && *p.add(n) != 0 {
+        n += 1;
+    }
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+    let _ = GlobalUnlock(g);
+    Some(s.replace("\r\n", "\n"))
+}
+
+/// Clipboard must already be open (and emptied).
+unsafe fn write_unicode_open(text: &str) -> bool {
+    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    put(CF_UNICODETEXT.0 as u32, wide.len() * 2, |dst| {
+        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst.as_mut_ptr(), wide.len() * 2);
+    })
+}
+
+/// The clipboard may be held by another app for a moment: retry for `patience`.
+unsafe fn open_patience(hwnd: HWND, patience: std::time::Duration) -> bool {
+    let until = std::time::Instant::now() + patience;
+    loop {
         if OpenClipboard(hwnd).is_ok() {
             return true;
         }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    false
+}
+
+/// The clipboard may be held by another app for a moment: retry briefly.
+unsafe fn open(hwnd: HWND) -> bool {
+    open_patience(hwnd, std::time::Duration::from_millis(45))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TextRead {
+    Rich { format: u8, plain: String, rich: Vec<u8> },
+    Text(String),
+    Empty,
+    Busy,
+}
+
+impl TextRead {
+    /// Serializes a clipboard text/rich read for `--clipboard-text` stdout pipe transfer.
+    pub fn encode_pipe(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            TextRead::Empty => out.push(b'E'),
+            TextRead::Busy => out.push(b'B'),
+            TextRead::Text(t) => {
+                out.push(b'T');
+                out.extend_from_slice(&(t.len() as u32).to_le_bytes());
+                out.extend_from_slice(t.as_bytes());
+            }
+            TextRead::Rich { format, plain, rich } => {
+                out.push(b'R');
+                out.push(*format);
+                out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(rich.len() as u32).to_le_bytes());
+                out.extend_from_slice(plain.as_bytes());
+                out.extend_from_slice(rich);
+            }
+        }
+        out
+    }
+
+    /// Parses `--clipboard-text` pipe bytes back into a `TextRead` (returns `None` on malformed/oversized data).
+    pub fn decode_pipe(bytes: &[u8]) -> Option<Self> {
+        use uulan_core::proto::{CLIP_HTML, CLIP_RICH_MAX_BYTES, CLIP_RTF};
+        const MAX_TEXT: usize = 900 * 1024;
+        let (&tag, rest) = bytes.split_first()?;
+        match tag {
+            b'E' if rest.is_empty() => Some(TextRead::Empty),
+            b'B' if rest.is_empty() => Some(TextRead::Busy),
+            b'T' => {
+                if rest.len() < 4 {
+                    return None;
+                }
+                let len = u32::from_le_bytes(rest[..4].try_into().ok()?) as usize;
+                let body = &rest[4..];
+                if len == 0 || len > MAX_TEXT || body.len() != len {
+                    return None;
+                }
+                let text = String::from_utf8(body.to_vec()).ok()?;
+                Some(TextRead::Text(text))
+            }
+            b'R' => {
+                if rest.len() < 9 {
+                    return None;
+                }
+                let format = rest[0];
+                if !matches!(format, CLIP_HTML | CLIP_RTF) {
+                    return None;
+                }
+                let plain_len = u32::from_le_bytes(rest[1..5].try_into().ok()?) as usize;
+                let rich_len = u32::from_le_bytes(rest[5..9].try_into().ok()?) as usize;
+                if rich_len == 0
+                    || rich_len > CLIP_RICH_MAX_BYTES
+                    || plain_len.saturating_add(rich_len).saturating_add(8) > CLIP_RICH_MAX_BYTES
+                {
+                    return None;
+                }
+                let body = &rest[9..];
+                if body.len() != plain_len.checked_add(rich_len)? {
+                    return None;
+                }
+                let plain = String::from_utf8(body[..plain_len].to_vec()).ok()?;
+                let rich = body[plain_len..].to_vec();
+                Some(TextRead::Rich { format, plain, rich })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Reads HTML/RTF rich text or plain Unicode text in one clipboard open, distinguishing a busy
+/// clipboard (`Busy`) from absence of text (`Empty`). Skips rich payloads with empty plain text
+/// when an image is also present so image sync handles "Copy Image" items.
+pub fn read_text_or_rich(hwnd: HWND, max_text: usize, max_rich: usize, patience: std::time::Duration) -> TextRead {
+    use uulan_core::proto::{CLIP_HTML, CLIP_RTF};
+    let html_fmt = cf_html();
+    let rtf_fmt = cf_rtf();
+    unsafe {
+        let has_html = html_fmt != 0 && IsClipboardFormatAvailable(html_fmt).is_ok();
+        let has_rtf = rtf_fmt != 0 && IsClipboardFormatAvailable(rtf_fmt).is_ok();
+        let has_unicode = IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok();
+        if !has_html && !has_rtf && !has_unicode {
+            return TextRead::Empty;
+        }
+        if !open_patience(hwnd, patience) {
+            return TextRead::Busy;
+        }
+        let plain = if has_unicode { read_unicode_open().unwrap_or_default() } else { String::new() };
+        let mut rich_hit = None;
+        if has_html || has_rtf {
+            let (code, fmt) = if has_html { (CLIP_HTML, html_fmt) } else { (CLIP_RTF, rtf_fmt) };
+            let mut bytes = global_bytes(fmt, max_rich + 1).unwrap_or_default();
+            while bytes.last() == Some(&0) {
+                bytes.pop();
+            }
+            if !bytes.is_empty()
+                && bytes.len() <= max_rich
+                && plain.len().saturating_add(bytes.len()).saturating_add(8) <= max_rich
+                && !(plain.is_empty() && has_image_format())
+            {
+                rich_hit = Some((code, bytes));
+            }
+        }
+        let _ = CloseClipboard();
+        if let Some((format, rich)) = rich_hit {
+            return TextRead::Rich { format, plain, rich };
+        }
+        if !plain.is_empty() && plain.len() <= max_text {
+            return TextRead::Text(plain);
+        }
+        TextRead::Empty
+    }
 }
 
 pub fn get_text(hwnd: HWND) -> Option<String> {
@@ -22,48 +197,71 @@ pub fn get_text(hwnd: HWND) -> Option<String> {
         if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() || !open(hwnd) {
             return None;
         }
-        let mut out = None;
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
-            let g = HGLOBAL(h.0);
-            let max_units = (GlobalSize(g) / 2).min(4 << 20);
-            let p = GlobalLock(g) as *const u16;
-            if !p.is_null() {
-                let mut n = 0usize;
-                while n < max_units && *p.add(n) != 0 {
-                    n += 1;
-                }
-                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
-                let _ = GlobalUnlock(g);
-            }
-        }
+        let out = read_unicode_open();
         let _ = CloseClipboard();
-        // Windows line endings -> Mac.
-        out.map(|s| s.replace("\r\n", "\n"))
+        out
+    }
+}
+
+/// Reads HTML or RTF rich text from the clipboard alongside plain Unicode text.
+pub fn get_rich(hwnd: HWND, max_bytes: usize) -> Option<(u8, String, Vec<u8>)> {
+    use uulan_core::proto::{CLIP_HTML, CLIP_RTF};
+    let html_fmt = cf_html();
+    let rtf_fmt = cf_rtf();
+    unsafe {
+        let has_html = html_fmt != 0 && IsClipboardFormatAvailable(html_fmt).is_ok();
+        let has_rtf = rtf_fmt != 0 && IsClipboardFormatAvailable(rtf_fmt).is_ok();
+        if (!has_html && !has_rtf) || !open(hwnd) {
+            return None;
+        }
+        let plain = read_unicode_open().unwrap_or_default();
+        let (code, fmt) = if has_html { (CLIP_HTML, html_fmt) } else { (CLIP_RTF, rtf_fmt) };
+        let mut bytes = global_bytes(fmt, max_bytes + 1).unwrap_or_default();
+        let _ = CloseClipboard();
+        while bytes.last() == Some(&0) {
+            bytes.pop();
+        }
+        if bytes.is_empty() || bytes.len() > max_bytes || (plain.is_empty() && has_image_format()) {
+            return None;
+        }
+        Some((code, plain, bytes))
     }
 }
 
 /// Returns the clipboard sequence number after our write (to ignore our own update).
 pub fn set_text(hwnd: HWND, text: &str) -> Option<u32> {
-    let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         if !open(hwnd) {
             return None;
         }
         let _ = EmptyClipboard();
-        let mut ok = false;
-        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let p = GlobalLock(g) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                let _ = GlobalUnlock(g);
-                // On success the clipboard owns the memory.
-                ok = SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(g.0)).is_ok();
-            }
-            if !ok {
-                let _ = GlobalFree(g);
-            }
+        let ok = write_unicode_open(text);
+        let _ = CloseClipboard();
+        ok.then(|| GetClipboardSequenceNumber())
+    }
+}
+
+/// Writes both plain Unicode text and rich text (`CLIP_HTML` or `CLIP_RTF`) atomically.
+pub fn set_rich(hwnd: HWND, format: u8, plain: &str, rich: &[u8]) -> Option<u32> {
+    use uulan_core::proto::{CLIP_HTML, CLIP_RTF};
+    let fmt = match format {
+        CLIP_HTML => cf_html(),
+        CLIP_RTF => cf_rtf(),
+        _ => return set_text(hwnd, plain),
+    };
+    if fmt == 0 || rich.is_empty() {
+        return set_text(hwnd, plain);
+    }
+    unsafe {
+        if !open(hwnd) {
+            return None;
         }
+        let _ = EmptyClipboard();
+        let mut ok = if !plain.is_empty() { write_unicode_open(plain) } else { false };
+        ok |= put(fmt, rich.len() + 1, |dst| {
+            dst[..rich.len()].copy_from_slice(rich);
+            dst[rich.len()] = 0;
+        });
         let _ = CloseClipboard();
         ok.then(|| GetClipboardSequenceNumber())
     }
@@ -168,13 +366,14 @@ fn png_format() -> u32 {
     unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) }
 }
 
+fn has_image_format() -> bool {
+    unsafe { IsClipboardFormatAvailable(png_format()).is_ok() || IsClipboardFormatAvailable(CF_DIB).is_ok() }
+}
+
 /// A picture is on the clipboard, without text: cells copied from Excel or Word come with a
 /// picture of themselves, and their text is what should be pasted. Cheap (does not open it).
 pub fn has_image() -> bool {
-    unsafe {
-        IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err()
-            && (IsClipboardFormatAvailable(png_format()).is_ok() || IsClipboardFormatAvailable(CF_DIB).is_ok())
-    }
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_err() && has_image_format() }
 }
 
 /// The copied picture as PNG: the copying app's own PNG, or its bitmap encoded. Ok(None) when
@@ -404,4 +603,49 @@ pub fn image_self_test() -> anyhow::Result<String> {
         let _ = DestroyWindow(hwnd);
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextRead;
+    use uulan_core::proto::{CLIP_HTML, CLIP_RICH_MAX_BYTES, CLIP_RTF};
+
+    #[test]
+    fn text_read_pipe_round_trip_and_bounds() {
+        for item in [
+            TextRead::Empty,
+            TextRead::Busy,
+            TextRead::Text("hello 世界\nline2".into()),
+            TextRead::Rich {
+                format: CLIP_HTML,
+                plain: "hi".into(),
+                rich: b"<b>hi</b>".to_vec(),
+            },
+            TextRead::Rich {
+                format: CLIP_RTF,
+                plain: String::new(),
+                rich: b"{\\rtf1 hi}".to_vec(),
+            },
+        ] {
+            let encoded = item.encode_pipe();
+            assert_eq!(TextRead::decode_pipe(&encoded), Some(item));
+        }
+
+        // Empty text or truncated/corrupt payloads are rejected cleanly.
+        assert_eq!(TextRead::decode_pipe(&[]), None);
+        assert_eq!(TextRead::decode_pipe(b"T\x00\x00\x00\x00"), None);
+        assert_eq!(TextRead::decode_pipe(b"T\x05\x00\x00\x00hi"), None);
+        assert_eq!(TextRead::decode_pipe(b"Eextra"), None);
+        assert_eq!(
+            TextRead::decode_pipe(
+                &TextRead::Rich {
+                    format: CLIP_HTML,
+                    plain: "a".into(),
+                    rich: vec![b'x'; CLIP_RICH_MAX_BYTES],
+                }
+                .encode_pipe()
+            ),
+            None
+        );
+    }
 }

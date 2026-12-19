@@ -69,6 +69,7 @@ struct Inner {
     /// Being torn down: what the encoder still returns is pulled and thrown away.
     draining: AtomicBool,
     stop: AtomicBool,
+    failed: Mutex<Option<String>>,
     last_time: AtomicI64,
     submits: Mutex<VecDeque<(i64, u64)>>,
     stats: Arc<EncStats>,
@@ -223,9 +224,19 @@ fn debug() -> bool {
     *D.get_or_init(|| std::env::var_os("UULAN_ENC_DEBUG").is_some())
 }
 
+fn mft_max_bps(bps: u32) -> u32 {
+    (bps as u64 * 12 / 10).min(u32::MAX as u64) as u32
+}
+
+fn mft_vbv_bytes(bps: u32, fps: u32) -> u32 {
+    (((bps as u64 * 3) / (2 * fps.max(1) as u64)).max(bps as u64 / 60) / 8)
+        .clamp(8_192, 4 * 1024 * 1024) as u32
+}
+
 /// `fast`: the encoder's fastest preset. Quick Sync defaults to a balanced one, which on the older
 /// iGPUs (UHD 630) takes 20 ms for a 2304x1440 H.264 picture and 35 ms for an HEVC one: too slow
-/// for 60 fps, and at LAN bitrates the preset makes no visible difference.
+/// for 60 fps, and at LAN bitrates the preset makes no visible difference. Also enabled on high-res
+/// / high-fps AMD AMF streams to prevent multi-frame encode spikes.
 unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32, fast: bool) {
     let set = |g: &GUID, v: VARIANT| {
         let r = c.SetValue(g, &v);
@@ -234,9 +245,12 @@ unsafe fn configure(c: &ICodecAPI, fps: u32, kbps: u32, fast: bool) {
             super::log(format!("codecapi {g:?} set={:?} now={back}", r.err().map(|e| e.code())));
         }
     };
+    let bps = kbps.saturating_mul(1000).max(100_000);
     set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true));
     set(&CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32));
-    set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(kbps.saturating_mul(1000)));
+    set(&CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bps));
+    set(&CODECAPI_AVEncCommonMaxBitRate, VARIANT::from(mft_max_bps(bps)));
+    set(&CODECAPI_AVEncCommonBufferSize, VARIANT::from(mft_vbv_bytes(bps, fps)));
     // Keyframes only on request (loss, new viewer): an endless GOP.
     set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(fps.max(1) * 600));
     set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32));
@@ -280,9 +294,10 @@ unsafe fn setup(
         mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
             .context("encoder rejected the capture device")?;
         let codec: Option<ICodecAPI> = mft.cast().ok();
-        let intel = attr_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute) == "VEN_8086";
+        let vendor = attr_string(a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute);
+        let fast = vendor == "VEN_8086" || (vendor == "VEN_1002" && (w as u64 * h as u64 >= 2_500_000 || fps >= 90));
         if let Some(c) = &codec {
-            configure(c, fps, kbps, intel);
+            configure(c, fps, kbps, fast);
         }
         let subtype = if hevc { MFVideoFormat_HEVC } else { MFVideoFormat_H264 };
         let ot = video_type(&subtype, w, h, fps)?;
@@ -293,7 +308,7 @@ unsafe fn setup(
         let it = video_type(&MFVideoFormat_NV12, w, h, fps)?;
         mft.SetInputType(0, &it, 0).context("SetInputType (NV12)")?;
         if let Some(c) = &codec {
-            configure(c, fps, kbps, intel);
+            configure(c, fps, kbps, fast);
         }
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -562,6 +577,7 @@ impl Encoder {
             force_key: AtomicBool::new(true),
             draining: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            failed: Mutex::new(None),
             last_time: AtomicI64::new(0),
             submits: Mutex::new(VecDeque::new()),
             stats,
@@ -608,6 +624,9 @@ impl Encoder {
             Backend::Qsv(q) => q.wait_ready(d),
             Backend::Soft(_) => true,
             Backend::Mft(m) => {
+                if m.inner.failed.lock().unwrap().is_some() {
+                    return false;
+                }
                 let c = m.inner.credit.lock().unwrap();
                 if *c > 0 {
                     return true;
@@ -615,6 +634,14 @@ impl Encoder {
                 let (c, _) = m.inner.cv.wait_timeout(c, d).unwrap();
                 *c > 0
             }
+        }
+    }
+
+    /// Returns and clears an asynchronous encoder failure (e.g. MFT event loop error), if any.
+    pub fn take_error(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Mft(m) => m.inner.failed.lock().unwrap().take(),
+            _ => None,
         }
     }
 
@@ -643,14 +670,18 @@ impl Encoder {
     }
 
     pub fn set_rate(&self, fps: u32, kbps: u32) {
+        let bps = kbps.saturating_mul(1000).max(100_000);
         match &self.backend {
             Backend::Nvenc(n) => n.enc.set_rate(fps, kbps),
             Backend::Qsv(q) => q.enc.set_rate(fps, kbps),
             Backend::Mft(m) => {
                 m.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
                 if let Some(c) = &m.inner.codec {
+                    let _g = m.inner.call.lock().unwrap();
                     unsafe {
-                        let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000)));
+                        let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
+                        let _ = c.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(mft_max_bps(bps)));
+                        let _ = c.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(mft_vbv_bytes(bps, fps)));
                     }
                 }
             }
@@ -658,7 +689,7 @@ impl Encoder {
                 s.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
                 if let Some(c) = &s.codec {
                     unsafe {
-                        let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000)));
+                        let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
                     }
                 }
             }
@@ -680,6 +711,9 @@ impl Encoder {
             Backend::Mft(m) => &m.inner,
             Backend::Soft(_) => bail!("the software encoder takes NV12 pictures in memory"),
         };
+        if let Some(err) = inner.failed.lock().unwrap().take() {
+            bail!("{err}");
+        }
         unsafe {
             let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, BOOL(0))?;
             if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
@@ -698,11 +732,6 @@ impl Encoder {
             inner.last_time.store(t, Relaxed);
             s.SetSampleTime(t)?;
             s.SetSampleDuration(inner.frame_dur.load(Relaxed))?;
-            if inner.force_key.swap(false, Relaxed) {
-                if let Some(c) = &inner.codec {
-                    let _ = c.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
-                }
-            }
             {
                 let mut c = inner.credit.lock().unwrap();
                 if *c == 0 {
@@ -718,6 +747,11 @@ impl Encoder {
                 }
             }
             let _g = inner.call.lock().unwrap();
+            if inner.force_key.swap(false, Relaxed) {
+                if let Some(c) = &inner.codec {
+                    let _ = c.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
+                }
+            }
             if debug() {
                 super::log(format!("enc submit t={t} at {}", now_us()));
             }
@@ -783,7 +817,15 @@ fn event_loop(inner: &Inner, gen: &IMFMediaEventGenerator) {
     loop {
         let ev = match unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) } {
             Ok(e) => e,
-            Err(_) => break,
+            Err(e) => {
+                if !inner.stop.load(Relaxed) && !inner.draining.load(Relaxed) {
+                    let msg = format!("encoder event loop exited: {e}");
+                    super::log(&msg);
+                    *inner.failed.lock().unwrap() = Some(msg);
+                    inner.cv.notify_all();
+                }
+                break;
+            }
         };
         if inner.stop.load(Relaxed) {
             break;
@@ -802,6 +844,14 @@ fn event_loop(inner: &Inner, gen: &IMFMediaEventGenerator) {
                 if !inner.draining.load(Relaxed) {
                     super::log(format!("encoder output: {e:#}"));
                 }
+            }
+        } else if ty == MEError.0 as u32 {
+            if !inner.stop.load(Relaxed) && !inner.draining.load(Relaxed) {
+                let status = unsafe { ev.GetStatus() };
+                let msg = format!("encoder MEError: {status:?}");
+                super::log(&msg);
+                *inner.failed.lock().unwrap() = Some(msg);
+                inner.cv.notify_all();
             }
         } else if ty == METransformDrainComplete.0 as u32 {
             break;

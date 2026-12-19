@@ -26,19 +26,25 @@
 
 use crate::net::{read_msg, write_msg};
 use crate::proto::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const PART: &str = ".uulanpart";
+const PART_META: &str = ".meta";
+/// Files at or above this size (for Purpose::Save with EF_FILE_MGMT) save resume metadata and
+/// support byte-offset resume after pause or network drop.
+pub const RESUME_THRESHOLD: u64 = 4 * 1024 * 1024;
+const RESUME_TAIL_BYTES: u64 = 65_536;
 /// The rate is measured over (at least) this much of the recent past.
 const RATE_WINDOW: Duration = Duration::from_secs(3);
 
@@ -100,6 +106,8 @@ pub enum FileEvent {
     Failed { dir: Dir, id: u32, label: String, why: String },
     /// Cancelled by the person here (`by_peer` false) or on the other side; nothing is kept.
     Cancelled { dir: Dir, id: u32, label: String, by_peer: bool },
+    /// Paused mid-transfer (`by_peer` false = paused here); `.uulanpart` + `.meta` kept for resume.
+    Paused { dir: Dir, id: u32, label: String, by_peer: bool },
     /// Host: put these on the clipboard and press paste (a Paste batch came in, or FILE_PASTE
     /// asked for one received before).
     Paste(Vec<PathBuf>),
@@ -150,6 +158,9 @@ impl FileEvent {
             FileEvent::Cancelled { dir, label, by_peer: false, .. } => format!("已取消{}{label}", dir.verb()),
             FileEvent::Cancelled { dir: Dir::Send, label, by_peer: true, .. } => format!("对方取消了接收{label}"),
             FileEvent::Cancelled { dir: Dir::Recv, label, by_peer: true, .. } => format!("对方取消了发送{label}"),
+            FileEvent::Paused { dir, label, by_peer: false, .. } => format!("已暂停{}{label}", dir.verb()),
+            FileEvent::Paused { dir: Dir::Send, label, by_peer: true, .. } => format!("对方暂停了接收{label}"),
+            FileEvent::Paused { dir: Dir::Recv, label, by_peer: true, .. } => format!("对方暂停了发送{label}"),
             FileEvent::Notice(t) => t.clone(),
             FileEvent::Paste(_) | FileEvent::Closed(_) => return None,
         })
@@ -162,7 +173,8 @@ impl FileEvent {
             | FileEvent::Progress { label, .. }
             | FileEvent::Done { label, .. }
             | FileEvent::Failed { label, .. }
-            | FileEvent::Cancelled { label, .. } => label,
+            | FileEvent::Cancelled { label, .. }
+            | FileEvent::Paused { label, .. } => label,
             _ => return false,
         };
         label.strip_prefix('「').and_then(|l| l.strip_suffix('」')) == Some(CLIP_IMAGE_NAME)
@@ -399,11 +411,26 @@ impl Meter {
 enum Job {
     /// `ours`: a file this program keeps itself (a copied picture), read as this process;
     /// anything else with the `Browse` access, if the host has one.
-    Batch { paths: Vec<PathBuf>, purpose: Purpose, ours: bool },
+    Batch { paths: Vec<PathBuf>, purpose: Purpose, ours: bool, dest_dir: Option<String> },
     /// What the viewer picked while browsing (FILE_FETCH `req`), read with the `Browse` access.
     Download { paths: Vec<PathBuf>, req: u32 },
     /// One file of the copied ones, from `offset` (at most `max_len` bytes when Some), for a FILE_GET stream request.
     Stream { req: u32, abs: PathBuf, rel: String, offset: u64, max_len: Option<u64>, ours: bool },
+}
+
+#[derive(Clone, Debug)]
+struct ResumeReqMsg {
+    offset: u64,
+    tail_len: u32,
+    tail_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ResumeMeta {
+    total_size: u64,
+    modified_ms: u64,
+    written: u64,
+    tail_sha256: String,
 }
 
 /// Jobs waiting to be sent, in order.
@@ -417,6 +444,7 @@ struct Outbox {
 struct PeerStop {
     id: u32,
     by_user: bool,
+    paused: bool,
     why: Option<String>,
 }
 
@@ -430,7 +458,9 @@ enum Want {
     /// FILE_DIR: the parts so far.
     Dir { tx: Sender<Result<DirList, String>>, got: Option<DirList> },
     /// FILE_FETCH: until its batch starts (or the host says why not).
-    Download { label: String },
+    Download { label: String, dest_dir: Option<PathBuf> },
+    /// FILE_MKDIR / FILE_RENAME / FILE_DELETE: result of the directory operation.
+    Op(Sender<Result<(), String>>),
 }
 
 /// The last paste batch sent (viewer): what it was pasted from (the clipboard's sequence number)
@@ -465,10 +495,19 @@ struct Inner {
     sending: AtomicU32,
     /// Batch being sent that the person here cancelled.
     cancel_send: AtomicU32,
+    /// Batch being sent that the person here paused.
+    pause_send: AtomicU32,
     peer_stop: Mutex<Option<PeerStop>>,
-    /// Batch being received (0: none) / that the person here cancelled.
+    /// Batch being received (0: none) / that the person here cancelled or paused.
     receiving: AtomicU32,
     cancel_recv: AtomicU32,
+    pause_recv: AtomicU32,
+    /// Negotiated `EF_FILE_MGMT`: enables large-file resume, custom target dir, and dir ops.
+    mgmt: AtomicBool,
+    /// Sender waiting for `FILE_RESUME_REQ` from receiver: `(batch_id, tx)`.
+    resume_wait: Mutex<Option<(u32, Sender<ResumeReqMsg>)>>,
+    /// Last accepted resume offset (> 0 when resumed), useful for diagnostics/tests.
+    last_resumed_offset: AtomicU64,
     /// Host: the copied files the viewer may ask for.
     shelf: Mutex<Option<Arc<Shelf>>>,
     /// Viewer: requests waiting for an answer.
@@ -550,8 +589,12 @@ impl Inner {
         if self.cancel_send.load(Relaxed) == id {
             return Some(Stop::Cancelled);
         }
+        if self.pause_send.load(Relaxed) == id {
+            return Some(Stop::Paused);
+        }
         match self.peer_stop.lock().unwrap().as_ref() {
             Some(p) if p.id == id && p.by_user => Some(Stop::PeerCancelled),
+            Some(p) if p.id == id && p.paused => Some(Stop::PeerPaused),
             Some(p) if p.id == id => Some(Stop::PeerFailed(p.why.clone())),
             _ => None,
         }
@@ -584,14 +627,17 @@ impl Inner {
             }
             Some(Want::Repaste { paths, key }) => {
                 // The host no longer has them: send them again.
-                if let Some(id) = self.push(Job::Batch { paths, purpose: Purpose::Paste, ours: false }) {
+                if let Some(id) = self.push(Job::Batch { paths, purpose: Purpose::Paste, ours: false, dest_dir: None }) {
                     *self.paste_memo.lock().unwrap() = Some(PasteMemo { key, id, arrived: false });
                 }
             }
             Some(Want::Dir { tx, .. }) => {
                 let _ = tx.send(Err(why));
             }
-            Some(Want::Download { label }) => (self.ev)(FileEvent::Notice(format!("无法下载{label}：{why}"))),
+            Some(Want::Download { label, .. }) => (self.ev)(FileEvent::Notice(format!("无法下载{label}：{why}"))),
+            Some(Want::Op(tx)) => {
+                let _ = tx.send(Err(why));
+            }
             None => {}
         }
     }
@@ -610,6 +656,9 @@ impl Inner {
                         let _ = tx.send(Err("连接已断开".into()));
                     }
                     Want::Dir { tx, .. } => {
+                        let _ = tx.send(Err("连接已断开".into()));
+                    }
+                    Want::Op(tx) => {
                         let _ = tx.send(Err("连接已断开".into()));
                     }
                     Want::Repaste { .. } | Want::Download { .. } => {}
@@ -699,9 +748,14 @@ impl FileLink {
             closed: AtomicBool::new(false),
             sending: AtomicU32::new(0),
             cancel_send: AtomicU32::new(0),
+            pause_send: AtomicU32::new(0),
             peer_stop: Mutex::new(None),
             receiving: AtomicU32::new(0),
             cancel_recv: AtomicU32::new(0),
+            pause_recv: AtomicU32::new(0),
+            mgmt: AtomicBool::new(false),
+            resume_wait: Mutex::new(None),
+            last_resumed_offset: AtomicU64::new(0),
             shelf: Mutex::new(None),
             wants: Mutex::new(HashMap::new()),
             next_req: AtomicU32::new(0),
@@ -720,7 +774,24 @@ impl FileLink {
 
     /// Queues files / folders to send (one batch).
     pub fn send(&self, paths: Vec<PathBuf>) -> bool {
-        !paths.is_empty() && !self.is_closed() && self.0.push(Job::Batch { paths, purpose: Purpose::Save, ours: false }).is_some()
+        self.send_to(paths, None)
+    }
+
+    /// Queues files / folders to send into a specific target folder on the peer (when `EF_FILE_MGMT`
+    /// is enabled and `dest_dir` is `Some`).
+    pub fn send_to(&self, paths: Vec<PathBuf>, dest_dir: Option<String>) -> bool {
+        let dest_dir = dest_dir.filter(|s| !s.trim().is_empty());
+        !paths.is_empty() && !self.is_closed() && self.0.push(Job::Batch { paths, purpose: Purpose::Save, ours: false, dest_dir }).is_some()
+    }
+
+    /// Enables M4 extensions (`EF_FILE_MGMT`: large-file resume, dir ops, targeted transfers).
+    pub fn set_mgmt(&self, on: bool) {
+        self.0.mgmt.store(on, Relaxed);
+    }
+
+    /// Returns the last byte offset (> 0) accepted for large-file resume on this link.
+    pub fn last_resumed_offset(&self) -> u64 {
+        self.0.last_resumed_offset.load(Relaxed)
     }
 
     /// Viewer: paste `paths` on the host (copied here, the person pressed paste in the session).
@@ -745,7 +816,7 @@ impl FileLink {
             self.0.post(FILE_PASTE, w.0);
             return PasteStart::Again;
         }
-        match self.0.push(Job::Batch { paths, purpose: Purpose::Paste, ours: false }) {
+        match self.0.push(Job::Batch { paths, purpose: Purpose::Paste, ours: false, dest_dir: None }) {
             Some(id) => {
                 *memo = Some(PasteMemo { key, id, arrived: false });
                 PasteStart::Sending
@@ -783,6 +854,11 @@ impl FileLink {
     /// Viewer: has the host send `paths` (as `list_dir` gave them) into this side's Downloads, as
     /// one batch that shows like any other. If the host can't, a Notice says why.
     pub fn download(&self, paths: Vec<String>) -> bool {
+        self.download_to(paths, None)
+    }
+
+    /// Viewer: downloads `paths` from the host directly into `local_dir` (or Downloads when None).
+    pub fn download_to(&self, paths: Vec<String>, local_dir: Option<PathBuf>) -> bool {
         if paths.is_empty() || self.is_closed() {
             return false;
         }
@@ -792,7 +868,7 @@ impl FileLink {
             1 => format!("「{first}」"),
             n => format!("「{first}」等 {n} 项"),
         };
-        let Some(req) = self.0.want(Want::Download { label }) else {
+        let Some(req) = self.0.want(Want::Download { label, dest_dir: local_dir }) else {
             return false;
         };
         let mut w = Writer::with_capacity(64);
@@ -802,6 +878,54 @@ impl FileLink {
         }
         self.0.post(FILE_FETCH, w.0);
         true
+    }
+
+    /// Viewer: creates folder `name` inside `parent` on the host.
+    pub fn mkdir(&self, parent: &str, name: &str, timeout: Duration) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        let Some(req) = self.0.want(Want::Op(tx)) else {
+            return Err("文件传输连接已断开".into());
+        };
+        let mut w = Writer::with_capacity(parent.len() + name.len() + 12);
+        w.u32(req).str16(parent).str16(name);
+        self.0.post(FILE_MKDIR, w.0);
+        let r = rx.recv_timeout(timeout);
+        self.0.wants.lock().unwrap().remove(&req);
+        r.unwrap_or_else(|_| Err("对方电脑没有回应".into()))
+    }
+
+    /// Viewer: renames `old_path` on the host to `new_name` (stays in the same parent folder).
+    pub fn rename(&self, old_path: &str, new_name: &str, timeout: Duration) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        let Some(req) = self.0.want(Want::Op(tx)) else {
+            return Err("文件传输连接已断开".into());
+        };
+        let mut w = Writer::with_capacity(old_path.len() + new_name.len() + 12);
+        w.u32(req).str16(old_path).str16(new_name);
+        self.0.post(FILE_RENAME, w.0);
+        let r = rx.recv_timeout(timeout);
+        self.0.wants.lock().unwrap().remove(&req);
+        r.unwrap_or_else(|_| Err("对方电脑没有回应".into()))
+    }
+
+    /// Viewer: deletes `paths` on the host permanently.
+    pub fn delete(&self, paths: Vec<String>, timeout: Duration) -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("没有选中任何文件".into());
+        }
+        let (tx, rx) = mpsc::channel();
+        let Some(req) = self.0.want(Want::Op(tx)) else {
+            return Err("文件传输连接已断开".into());
+        };
+        let mut w = Writer::with_capacity(64);
+        w.u32(req).u16(paths.len().min(u16::MAX as usize) as u16);
+        for p in paths.iter().take(u16::MAX as usize) {
+            w.str16(p);
+        }
+        self.0.post(FILE_DELETE, w.0);
+        let r = rx.recv_timeout(timeout);
+        self.0.wants.lock().unwrap().remove(&req);
+        r.unwrap_or_else(|_| Err("对方电脑没有回应".into()))
     }
 
     /// Lists everything under the peer's copied item(s) `clip`, folders before their contents
@@ -864,6 +988,30 @@ impl FileLink {
                 }
                 let mut w = Writer::with_capacity(8);
                 w.u32(id).u8(FILE_CANCEL_USER).str16("");
+                i.post(FILE_CANCEL, w.0);
+                true
+            }
+        }
+    }
+
+    /// Pauses the active batch in `dir`, keeping `.uulanpart` + `.meta` for large-file resume.
+    pub fn pause(&self, dir: Dir) -> bool {
+        let i = &self.0;
+        match dir {
+            Dir::Send => {
+                let id = i.sending.load(Relaxed);
+                if id != 0 {
+                    i.pause_send.store(id, Relaxed);
+                }
+                id != 0
+            }
+            Dir::Recv => {
+                let id = i.receiving.load(Relaxed);
+                if id == 0 || i.pause_recv.swap(id, Relaxed) == id {
+                    return id != 0;
+                }
+                let mut w = Writer::with_capacity(8);
+                w.u32(id).u8(FILE_CANCEL_PAUSE).str16("");
                 i.post(FILE_CANCEL, w.0);
                 true
             }
@@ -969,7 +1117,10 @@ fn label(paths: &[PathBuf], entries: Option<&[Entry]>) -> String {
 enum Stop {
     /// The person here cancelled.
     Cancelled,
+    /// The person here paused (`FILE_CANCEL_PAUSE` / `pause_send`).
+    Paused,
     PeerCancelled,
+    PeerPaused,
     /// The receiver could not take it (its words, if it said).
     PeerFailed(Option<String>),
     /// Reading here went wrong.
@@ -980,13 +1131,13 @@ enum Stop {
 fn send_loop(link: &Inner, ev: EventFn) {
     while let Some((id, job)) = link.next_job() {
         match job {
-            Job::Batch { paths, purpose, ours } => {
+            Job::Batch { paths, purpose, ours, dest_dir } => {
                 let req = match purpose {
                     Purpose::Fetch(r) => Some(r),
                     _ => None,
                 };
                 let arrived = match if ours { Ok(None) } else { link.access() } {
-                    Ok(_access) => send_batch(link, id, &paths, purpose, req, &ev),
+                    Ok(_access) => send_batch(link, id, &paths, purpose, req, dest_dir.as_deref(), &ev),
                     Err(why) => {
                         if let Some(r) = req {
                             refuse(link, r, &why);
@@ -1014,7 +1165,7 @@ fn send_loop(link: &Inner, ev: EventFn) {
                 // Read as whoever the host lets the viewer browse as (Windows service: the user).
                 match link.browse().map(|b| (b.access)()) {
                     Some(Ok(_access)) => {
-                        send_batch(link, id, &paths, Purpose::Save, Some(req), &ev);
+                        send_batch(link, id, &paths, Purpose::Save, Some(req), None, &ev);
                     }
                     Some(Err(why)) => refuse(link, req, &why),
                     None => refuse(link, req, NO_BROWSE),
@@ -1032,14 +1183,68 @@ fn refuse(link: &Inner, req: u32, why: &str) {
     link.send(FILE_REQ_FAILED, &w.0);
 }
 
-/// FILE_BATCH: u32 id, u32 files, u64 total, str8 label, u8 purpose (+ u32 req).
-fn batch_head(id: u32, files: u32, total: u64, label: &str, purpose: u8, req: Option<u32>) -> Vec<u8> {
-    let mut w = Writer::with_capacity(64);
+/// FILE_BATCH: u32 id, u32 files, u64 total, str8 label, u8 purpose (+ u32 req, + str16 dest_dir).
+fn batch_head(id: u32, files: u32, total: u64, label: &str, purpose: u8, req: Option<u32>, dest_dir: Option<&str>) -> Vec<u8> {
+    let mut w = Writer::with_capacity(64 + dest_dir.map_or(0, str::len));
     w.u32(id).u32(files).u64(total).str8(label).u8(purpose);
-    if let Some(r) = req {
+    if let Some(d) = dest_dir {
+        w.u32(req.unwrap_or(0)).str16(d);
+    } else if let Some(r) = req {
         w.u32(r);
     }
     w.0
+}
+
+fn meta_path(tmp: &Path) -> PathBuf {
+    let mut s = tmp.as_os_str().to_owned();
+    s.push(PART_META);
+    PathBuf::from(s)
+}
+
+fn tail_sha256(f: &mut File, written: u64) -> io::Result<(u32, String)> {
+    let tail_len = written.min(RESUME_TAIL_BYTES);
+    f.seek(SeekFrom::Start(written.saturating_sub(tail_len)))?;
+    let hex = crate::update::sha256_hex(f.take(tail_len))?;
+    Ok((tail_len as u32, hex))
+}
+
+fn wait_resume_req(link: &Inner, id: u32, rx: &Receiver<ResumeReqMsg>) -> Result<ResumeReqMsg, Stop> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(s) = link.stopped(id) {
+            return Err(s);
+        }
+        if link.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Stop::Lost);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Ok(ResumeReqMsg { offset: 0, tail_len: 0, tail_sha256: String::new() });
+        }
+        match rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+            Ok(msg) => return Ok(msg),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Stop::Lost),
+        }
+    }
+}
+
+fn verify_resume_tail(f: &mut File, size: u64, req: &ResumeReqMsg) -> u64 {
+    if req.offset == 0 || req.offset >= size || req.tail_len == 0 {
+        return 0;
+    }
+    let expect_tail = req.offset.min(RESUME_TAIL_BYTES);
+    if req.tail_len as u64 != expect_tail || req.tail_sha256.len() != 64 {
+        return 0;
+    }
+    let start = req.offset - expect_tail;
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return 0;
+    }
+    match crate::update::sha256_hex(f.take(expect_tail)) {
+        Ok(hex) if hex == req.tail_sha256 => req.offset,
+        _ => 0,
+    }
 }
 
 /// Reads up to `buf.len()` bytes, retrying on `Interrupted`.
@@ -1054,7 +1259,7 @@ fn read_retry(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
 
 /// Sends a batch; true when all of it went (the receiver has it once it reads the end). `req`:
 /// the peer's request it answers (FILE_GET, FILE_FETCH), told if there is nothing to send.
-fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: Option<u32>, ev: &EventFn) -> bool {
+fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: Option<u32>, dest_dir: Option<&str>, ev: &EventFn) -> bool {
     let dir = Dir::Send;
     let started = Instant::now();
     ev(FileEvent::Preparing { dir, id, label: label(paths, None), queued: link.queued(), purpose });
@@ -1077,7 +1282,7 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
     }
     let total: u64 = entries.iter().map(|e| e.size).sum();
     let files = entries.iter().filter(|e| !e.dir).count() as u32;
-    if !link.send(FILE_BATCH, &batch_head(id, files, total, &label, purpose.code(), req)) {
+    if !link.send(FILE_BATCH, &batch_head(id, files, total, &label, purpose.code(), req, dest_dir)) {
         ev(FileEvent::Failed { dir, id, label, why: "连接已断开".into() });
         return false;
     }
@@ -1087,12 +1292,13 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
     let mut done = 0u64;
     let mut skipped = 0u32;
     let mut buf = vec![0u8; FILE_CHUNK];
+    let mgmt = link.mgmt.load(Relaxed);
     let stop: Option<Stop> = 'batch: {
         for e in &entries {
             if let Some(s) = link.stopped(id) {
                 break 'batch Some(s);
             }
-            let mut b = Writer::with_capacity(e.rel.len() + 16);
+            let mut b = Writer::with_capacity(e.rel.len() + 24);
             if e.dir {
                 b.u8(1).u64(0).str16(&e.rel);
                 if !link.send(FILE_BEGIN, &b.0) {
@@ -1110,13 +1316,59 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
                     continue;
                 }
             };
+            let ask_resume = mgmt && purpose == Purpose::Save && e.size >= RESUME_THRESHOLD;
             b.u8(0).u64(e.size).str16(&e.rel);
+            let resume_rx = if ask_resume {
+                b.u64(e.modified_ms);
+                let (rtx, rrx) = mpsc::channel();
+                *link.resume_wait.lock().unwrap() = Some((id, rtx));
+                Some(rrx)
+            } else {
+                None
+            };
             if !link.send(FILE_BEGIN, &b.0) {
+                if resume_rx.is_some() {
+                    *link.resume_wait.lock().unwrap() = None;
+                }
                 break 'batch Some(Stop::Lost);
+            }
+            let accepted = if let Some(rrx) = resume_rx {
+                let res = wait_resume_req(link, id, &rrx);
+                let mut rw = link.resume_wait.lock().unwrap();
+                if rw.as_ref().is_some_and(|(wid, _)| *wid == id) {
+                    *rw = None;
+                }
+                drop(rw);
+                match res {
+                    Ok(req_msg) => {
+                        let acc = verify_resume_tail(&mut f, e.size, &req_msg);
+                        let mut ack = Writer::with_capacity(12);
+                        ack.u32(id).u64(acc);
+                        if !link.send(FILE_RESUME_ACK, &ack.0) {
+                            break 'batch Some(Stop::Lost);
+                        }
+                        if acc > 0 {
+                            if let Err(err) = f.seek(SeekFrom::Start(acc)) {
+                                break 'batch Some(Stop::Error(format!("定位「{}」断点失败：{}", e.rel, io_why(&err))));
+                            }
+                            link.last_resumed_offset.store(acc, Relaxed);
+                        } else if f.seek(SeekFrom::Start(0)).is_err() {
+                            break 'batch Some(Stop::Error(format!("无法读取「{}」", e.rel)));
+                        }
+                        acc
+                    }
+                    Err(s) => break 'batch Some(s),
+                }
+            } else {
+                0
+            };
+            done += accepted;
+            if accepted > 0 {
+                ev(FileEvent::Progress { dir, id, label: label.clone(), done, total, bytes_per_s: 0.0, queued: link.queued(), purpose });
             }
             // Exactly the size announced: a file that grows meanwhile is cut there, one that
             // shrank fails the batch (the receiver would get a short file).
-            let mut left = e.size;
+            let mut left = e.size - accepted;
             while left > 0 {
                 if let Some(s) = link.stopped(id) {
                     break 'batch Some(s);
@@ -1154,6 +1406,7 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
     match &stop {
         None => end.u32(id).u8(FILE_END_OK),
         Some(Stop::Cancelled) => end.u32(id).u8(FILE_END_CANCELLED),
+        Some(Stop::Paused | Stop::PeerPaused) => end.u32(id).u8(FILE_END_PAUSED),
         Some(Stop::Error(why)) => end.u32(id).u8(FILE_END_FAILED).str16(why),
         Some(_) => end.u32(id).u8(FILE_END_FAILED),
     };
@@ -1166,6 +1419,8 @@ fn send_batch(link: &Inner, id: u32, paths: &[PathBuf], purpose: Purpose, req: O
         None => FileEvent::Done { dir, id, label, total: done, items: Vec::new(), skipped, purpose, secs },
         Some(Stop::Cancelled) => FileEvent::Cancelled { dir, id, label, by_peer: false },
         Some(Stop::PeerCancelled) => FileEvent::Cancelled { dir, id, label, by_peer: true },
+        Some(Stop::Paused) => FileEvent::Paused { dir, id, label, by_peer: false },
+        Some(Stop::PeerPaused) => FileEvent::Paused { dir, id, label, by_peer: true },
         Some(Stop::PeerFailed(why)) => {
             let why = why.map(|w| format!("对方电脑上{w}")).unwrap_or_else(|| "对方停止了接收".into());
             FileEvent::Failed { dir, id, label, why }
@@ -1192,7 +1447,7 @@ fn send_stream(link: &Inner, id: u32, req: u32, abs: &Path, rel: &str, offset: u
         Ok((f, total))
     });
     let total = opened.as_ref().map_or(0, |(_, n)| *n);
-    if !link.send(FILE_BATCH, &batch_head(id, 1, total, &label, FILE_FOR_STREAM, Some(req))) {
+    if !link.send(FILE_BATCH, &batch_head(id, 1, total, &label, FILE_FOR_STREAM, Some(req), None)) {
         return;
     }
     let fail = |why: String| {
@@ -1256,12 +1511,14 @@ fn send_stream(link: &Inner, id: u32, req: u32, abs: &Path, rel: &str, offset: u
 
 /// The file being written.
 struct Cur {
-    f: File,
+    f: Option<File>,
     tmp: PathBuf,
     full: PathBuf,
     rel: String,
     expect: u64,
     got: u64,
+    modified_ms: u64,
+    resume_candidate: Option<u64>,
 }
 
 struct Incoming {
@@ -1272,23 +1529,74 @@ struct Incoming {
     purpose: Purpose,
     started: Instant,
     dest: PathBuf,
+    /// Optional user impersonation token guard held while receiving into a custom host directory.
+    _access: Option<Box<dyn std::any::Any>>,
     /// Top-level name from the peer -> path it is saved under.
     tops: HashMap<String, PathBuf>,
     /// Top-level items created for this batch (removed if it does not complete).
     items: Vec<PathBuf>,
     cur: Option<Cur>,
-    /// Stopped and reported (cancelled or failed): the rest of the batch is ignored.
+    /// Stopped and reported (cancelled, paused or failed): the rest of the batch is ignored.
     stopped: bool,
     meter: Meter,
     last: Instant,
 }
 
+fn check_resume_candidate(full: &Path, total_size: u64, modified_ms: u64) -> Option<(u64, u32, String)> {
+    let mut tmp = full.as_os_str().to_owned();
+    tmp.push(PART);
+    let tmp = PathBuf::from(tmp);
+    let meta_bytes = fs::read(meta_path(&tmp)).ok()?;
+    let meta: ResumeMeta = serde_json::from_slice(&meta_bytes).ok()?;
+    if meta.total_size != total_size || meta.modified_ms != modified_ms || meta.written == 0 || meta.written >= total_size {
+        return None;
+    }
+    let mut f = File::open(&tmp).ok()?;
+    let actual_len = f.metadata().ok()?.len();
+    if actual_len != meta.written {
+        return None;
+    }
+    let (tail_len, hex) = tail_sha256(&mut f, actual_len).ok()?;
+    if hex != meta.tail_sha256 {
+        return None;
+    }
+    Some((meta.written, tail_len, hex))
+}
+
 impl Incoming {
     fn drop_partial(&mut self) {
-        if let Some(c) = self.cur.take() {
-            drop(c.f);
+        if let Some(mut c) = self.cur.take() {
+            drop(c.f.take());
+            let _ = fs::remove_file(meta_path(&c.tmp));
             let _ = fs::remove_file(c.tmp);
         }
+    }
+
+    /// Saves `.uulanpart.meta` for the active ≥4 MiB file on pause or unexpected drop.
+    fn preserve_partial(&mut self) {
+        let Some(mut c) = self.cur.take() else { return };
+        if let Some(mut f) = c.f.take() {
+            let _ = f.flush();
+            drop(f);
+        }
+        if self.purpose == Purpose::Save && c.expect >= RESUME_THRESHOLD && c.got > 0 && c.got < c.expect {
+            if let Ok(mut f) = File::open(&c.tmp) {
+                if let Ok((_, hex)) = tail_sha256(&mut f, c.got) {
+                    let meta = ResumeMeta {
+                        total_size: c.expect,
+                        modified_ms: c.modified_ms,
+                        written: c.got,
+                        tail_sha256: hex,
+                    };
+                    if let Ok(json) = serde_json::to_vec(&meta) {
+                        let _ = fs::write(meta_path(&c.tmp), json);
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(meta_path(&c.tmp));
+        let _ = fs::remove_file(&c.tmp);
     }
 
     /// Takes away everything this batch created.
@@ -1307,14 +1615,35 @@ impl Incoming {
         }
     }
 
-    fn begin(&mut self, kind: u8, size: u64, path: &str) -> Result<(), String> {
+    fn begin(&mut self, link: &Arc<Inner>, kind: u8, size: u64, path: &str, modified_ms: Option<u64>) -> Result<(), String> {
         let comps = sanitize(path);
         let Some(top) = comps.first() else { return Err(format!("无效的文件名「{path}」")) };
+        let mgmt_resume = link.mgmt.load(Relaxed)
+            && self.purpose == Purpose::Save
+            && kind == 0
+            && size >= RESUME_THRESHOLD
+            && modified_ms.is_some();
+        let ms = modified_ms.unwrap_or(0);
+        let mut candidate_info = None;
         let base = match self.tops.get(top) {
             Some(p) => p.clone(),
             None => {
                 fs::create_dir_all(&self.dest).map_err(|e| format!("无法创建「{}」：{}", self.dest.display(), io_why(&e)))?;
-                let p = unique(&self.dest, top);
+                let p = if mgmt_resume && comps.len() == 1 {
+                    let direct = self.dest.join(top);
+                    if fs::symlink_metadata(&direct).is_err() {
+                        if let Some(info) = check_resume_candidate(&direct, size, ms) {
+                            candidate_info = Some(info);
+                            direct
+                        } else {
+                            unique(&self.dest, top)
+                        }
+                    } else {
+                        unique(&self.dest, top)
+                    }
+                } else {
+                    unique(&self.dest, top)
+                };
                 self.tops.insert(top.clone(), p.clone());
                 self.items.push(p.clone());
                 p
@@ -1330,8 +1659,41 @@ impl Incoming {
         let mut tmp = full.clone().into_os_string();
         tmp.push(PART);
         let tmp = PathBuf::from(tmp);
+        if mgmt_resume {
+            if candidate_info.is_none() && fs::symlink_metadata(&full).is_err() {
+                candidate_info = check_resume_candidate(&full, size, ms);
+            }
+            let (offset, tail_len, tail_sha256) = candidate_info.clone().unwrap_or((0, 0, String::new()));
+            let resume_candidate = (offset > 0).then_some(offset);
+            self.cur = Some(Cur { f: None, tmp, full, rel: path.to_string(), expect: size, got: 0, modified_ms: ms, resume_candidate });
+            let mut req_w = Writer::with_capacity(tail_sha256.len() + 20);
+            req_w.u32(self.id).u64(offset).u32(tail_len).str16(&tail_sha256);
+            link.post(FILE_RESUME_REQ, req_w.0);
+            return Ok(());
+        }
         let f = File::create(&tmp).map_err(|e| format!("无法写入「{}」：{}", full.display(), io_why(&e)))?;
-        self.cur = Some(Cur { f, tmp, full, rel: path.to_string(), expect: size, got: 0 });
+        self.cur = Some(Cur { f: Some(f), tmp, full, rel: path.to_string(), expect: size, got: 0, modified_ms: 0, resume_candidate: None });
+        Ok(())
+    }
+
+    fn resume_ack(&mut self, accepted: u64) -> Result<(), String> {
+        let Some(c) = self.cur.as_mut() else { return Ok(()) };
+        if accepted > 0 && c.resume_candidate == Some(accepted) && accepted < c.expect {
+            if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&c.tmp) {
+                if f.set_len(accepted).is_ok() && f.seek(SeekFrom::Start(accepted)).is_ok() {
+                    c.f = Some(f);
+                    c.got = accepted;
+                    c.resume_candidate = None;
+                    self.done += accepted;
+                    return Ok(());
+                }
+            }
+        }
+        let _ = fs::remove_file(meta_path(&c.tmp));
+        let f = File::create(&c.tmp).map_err(|e| format!("无法写入「{}」：{}", c.full.display(), io_why(&e)))?;
+        c.f = Some(f);
+        c.got = 0;
+        c.resume_candidate = None;
         Ok(())
     }
 
@@ -1342,16 +1704,22 @@ impl Incoming {
         if c.got > c.expect {
             return Err(format!("「{}」收到的数据比大小多", c.rel));
         }
-        c.f.write_all(body).map_err(|e| format!("写入「{}」出错：{}", c.full.display(), io_why(&e)))
+        if c.f.is_none() {
+            let f = File::create(&c.tmp).map_err(|e| format!("无法写入「{}」：{}", c.full.display(), io_why(&e)))?;
+            c.f = Some(f);
+        }
+        c.f.as_mut().unwrap().write_all(body).map_err(|e| format!("写入「{}」出错：{}", c.full.display(), io_why(&e)))
     }
 
     fn end_file(&mut self) -> Result<(), String> {
-        let Some(c) = self.cur.take() else { return Ok(()) };
+        let Some(mut c) = self.cur.take() else { return Ok(()) };
+        let _ = fs::remove_file(meta_path(&c.tmp));
         if c.got != c.expect {
+            drop(c.f.take());
             let _ = fs::remove_file(&c.tmp);
             return Err(format!("「{}」没有收完整（{} / {}）", c.rel, size(c.got), size(c.expect)));
         }
-        drop(c.f);
+        drop(c.f.take());
         let target = if c.full.exists() { unique(c.full.parent().unwrap_or(&self.dest), &file_name(&c.full)) } else { c.full };
         fs::rename(&c.tmp, &target).map_err(|e| format!("无法保存「{}」：{}", target.display(), io_why(&e)))
     }
@@ -1406,12 +1774,17 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break "closed by the other side".into(),
             Err(e) => break e.to_string(),
         };
-        // The person here cancelled the batch coming in (FileLink::cancel told the sender).
+        // The person here cancelled or paused the batch coming in.
         if let Some(b) = inc.as_mut().filter(|b| !b.stopped && link.cancel_recv.load(Relaxed) == b.id) {
             b.discard();
             b.stopped = true;
             ev(FileEvent::Cancelled { dir: Dir::Recv, id: b.id, label: b.label.clone(), by_peer: false });
             fetched(link, b.purpose, Err("已取消".into()));
+        } else if let Some(b) = inc.as_mut().filter(|b| !b.stopped && link.pause_recv.load(Relaxed) == b.id) {
+            b.preserve_partial();
+            b.stopped = true;
+            ev(FileEvent::Paused { dir: Dir::Recv, id: b.id, label: b.label.clone(), by_peer: false });
+            fetched(link, b.purpose, Err("已暂停".into()));
         }
         let mut r = Reader::new(&body);
         match ty {
@@ -1430,6 +1803,7 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                 };
                 let code = r.u8().unwrap_or(FILE_FOR_SAVE);
                 let req = r.u32().unwrap_or(0);
+                let dest_override = r.str16().filter(|s| !s.is_empty());
                 if code == FILE_FOR_STREAM {
                     match link.wants.lock().unwrap().remove(&req) {
                         Some(Want::Stream(pipe)) if !pipe.reader_gone() => stream = Some(StreamIn { id, pipe, stopped: false }),
@@ -1447,16 +1821,43 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                     FILE_FOR_FETCH => Purpose::Fetch(req),
                     _ => Purpose::Save,
                 };
+                let mut download_dest = None;
                 if purpose == Purpose::Save && req != 0 {
                     // A download under way: from here on it shows like any batch.
                     let mut wants = link.wants.lock().unwrap();
-                    if matches!(wants.get(&req), Some(Want::Download { .. })) {
-                        wants.remove(&req);
+                    if let Some(Want::Download { dest_dir, .. }) = wants.remove(&req) {
+                        download_dest = dest_dir;
                     }
                 }
                 link.receiving.store(id, Relaxed);
-                let root = dest(purpose);
-                let dest = if purpose.staged() { stage_dir(link, &root) } else { root };
+                let mut access_guard = None;
+                let mut custom_err = None;
+                let dest_dir = if let Some(d) = download_dest {
+                    d
+                } else if purpose == Purpose::Save && req == 0 && link.mgmt.load(Relaxed) {
+                    if let Some(d) = dest_override {
+                        if let Some(b) = link.browse() {
+                            match (b.access)() {
+                                Ok(guard) => {
+                                    access_guard = Some(guard);
+                                    PathBuf::from(d)
+                                }
+                                Err(why) => {
+                                    custom_err = Some(why);
+                                    dest(purpose)
+                                }
+                            }
+                        } else {
+                            custom_err = Some(NO_BROWSE.into());
+                            dest(purpose)
+                        }
+                    } else {
+                        dest(purpose)
+                    }
+                } else {
+                    let root = dest(purpose);
+                    if purpose.staged() { stage_dir(link, &root) } else { root }
+                };
                 let now = Instant::now();
                 let mut b = Incoming {
                     id,
@@ -1471,10 +1872,11 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                     stopped: false,
                     meter: Meter::new(now),
                     last: now,
-                    dest,
+                    dest: dest_dir,
+                    _access: access_guard,
                 };
                 ev(FileEvent::Progress { dir: Dir::Recv, id, label, done: 0, total, bytes_per_s: 0.0, queued: 0, purpose });
-                if let Some(why) = space_problem(&b.dest, total) {
+                if let Some(why) = custom_err.or_else(|| space_problem(&b.dest, total)) {
                     fetched(link, purpose, Err(why.clone()));
                     b.fail(link, &ev, why);
                 }
@@ -1503,7 +1905,10 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                         b.drop_partial();
                         match (r.u8(), r.u64(), r.u16()) {
                             (Some(kind), Some(size), Some(n)) => match r.bytes(n as usize) {
-                                Some(p) => b.begin(kind, size, &String::from_utf8_lossy(p)),
+                                Some(p) => {
+                                    let ms = r.u64();
+                                    b.begin(link, kind, size, &String::from_utf8_lossy(p), ms)
+                                }
                                 None => Ok(()),
                             },
                             _ => Ok(()),
@@ -1524,6 +1929,41 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                         ev(FileEvent::Progress { dir: Dir::Recv, id, label, done, total, bytes_per_s, queued: 0, purpose });
                     }
                     Ok(()) => {}
+                }
+            }
+            FILE_RESUME_REQ => {
+                if let (Some(id), Some(offset), Some(tail_len), Some(tail_sha256)) = (r.u32(), r.u64(), r.u32(), r.str16()) {
+                    let mut w = link.resume_wait.lock().unwrap();
+                    if let Some((want_id, tx)) = w.take() {
+                        if want_id == id {
+                            let _ = tx.send(ResumeReqMsg { offset, tail_len, tail_sha256 });
+                        } else {
+                            *w = Some((want_id, tx));
+                        }
+                    }
+                }
+            }
+            FILE_RESUME_ACK => {
+                if let (Some(id), Some(accepted)) = (r.u32(), r.u64()) {
+                    if let Some(b) = inc.as_mut().filter(|b| !b.stopped && b.id == id) {
+                        if let Err(why) = b.resume_ack(accepted) {
+                            fetched(link, b.purpose, Err(why.clone()));
+                            b.fail(link, &ev, why);
+                        } else if accepted > 0 {
+                            link.last_resumed_offset.store(accepted, Relaxed);
+                            let bytes_per_s = b.meter.rate(Instant::now(), b.done);
+                            ev(FileEvent::Progress {
+                                dir: Dir::Recv,
+                                id: b.id,
+                                label: b.label.clone(),
+                                done: b.done,
+                                total: b.total,
+                                bytes_per_s,
+                                queued: 0,
+                                purpose: b.purpose,
+                            });
+                        }
+                    }
                 }
             }
             FILE_BATCH_END => {
@@ -1570,6 +2010,11 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                         fetched(link, purpose, Err("对方取消了发送".into()));
                         ev(FileEvent::Cancelled { dir: Dir::Recv, id, label, by_peer: true });
                     }
+                    FILE_END_PAUSED => {
+                        b.preserve_partial();
+                        fetched(link, purpose, Err("对方暂停了发送".into()));
+                        ev(FileEvent::Paused { dir: Dir::Recv, id, label, by_peer: true });
+                    }
                     _ => {
                         b.discard();
                         let why = why.map(|w| format!("对方电脑上{w}")).unwrap_or_else(|| "对方中止了发送".into());
@@ -1580,9 +2025,11 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
             }
             FILE_CANCEL => {
                 if let Some(id) = r.u32() {
-                    let by_user = r.u8() == Some(FILE_CANCEL_USER);
+                    let reason = r.u8();
+                    let by_user = reason == Some(FILE_CANCEL_USER);
+                    let paused = reason == Some(FILE_CANCEL_PAUSE);
                     let why = r.str16().filter(|w| !w.is_empty());
-                    *link.peer_stop.lock().unwrap() = Some(PeerStop { id, by_user, why });
+                    *link.peer_stop.lock().unwrap() = Some(PeerStop { id, by_user, paused, why });
                 }
             }
             FILE_NOTICE => ev(FileEvent::Notice(String::from_utf8_lossy(&body).into_owned())),
@@ -1616,6 +2063,22 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                 let paths: Vec<String> = (0..n).map_while(|_| r.str16()).collect();
                 let l = link.clone();
                 let _ = std::thread::Builder::new().name("files-fetch".into()).spawn(move || serve_fetch(&l, req, paths));
+            }
+            FILE_MKDIR => {
+                let (Some(req), Some(parent), Some(name)) = (r.u32(), r.str16(), r.str16()) else { continue };
+                let l = link.clone();
+                let _ = std::thread::Builder::new().name("files-mkdir".into()).spawn(move || serve_mkdir(&l, req, &parent, &name));
+            }
+            FILE_RENAME => {
+                let (Some(req), Some(old_path), Some(new_name)) = (r.u32(), r.str16(), r.str16()) else { continue };
+                let l = link.clone();
+                let _ = std::thread::Builder::new().name("files-rename".into()).spawn(move || serve_rename(&l, req, &old_path, &new_name));
+            }
+            FILE_DELETE => {
+                let (Some(req), Some(n)) = (r.u32(), r.u16()) else { continue };
+                let paths: Vec<String> = (0..n).map_while(|_| r.str16()).collect();
+                let l = link.clone();
+                let _ = std::thread::Builder::new().name("files-delete".into()).spawn(move || serve_delete(&l, req, paths));
             }
             // ---- answers to our requests (viewer side) ----
             FILE_DIR_LIST => {
@@ -1661,11 +2124,24 @@ fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
                 let (Some(req), Some(why)) = (r.u32(), r.str16()) else { continue };
                 link.want_failed(req, why);
             }
+            FILE_OP_RES => {
+                let (Some(req), Some(status), Some(msg)) = (r.u32(), r.u8(), r.str16()) else { continue };
+                if let Some(Want::Op(tx)) = link.wants.lock().unwrap().remove(&req) {
+                    let _ = tx.send(if status == 0 { Ok(()) } else { Err(msg) });
+                }
+            }
             _ => {}
         }
     };
     if let Some(mut b) = inc.take().filter(|b| !b.stopped) {
-        b.discard();
+        if link.mgmt.load(Relaxed)
+            && b.purpose == Purpose::Save
+            && b.cur.as_ref().is_some_and(|c| c.expect >= RESUME_THRESHOLD && c.got > 0 && c.got < c.expect)
+        {
+            b.preserve_partial();
+        } else {
+            b.discard();
+        }
         fetched(link, b.purpose, Err("连接已断开".into()));
         ev(FileEvent::Failed { dir: Dir::Recv, id: b.id, label: b.label.clone(), why: "连接已断开".into() });
     }
@@ -1731,7 +2207,7 @@ fn serve_get(link: &Arc<Inner>, req: u32, clip: u32, index: u32, offset: u64, ma
     let Some(shelf) = link.shelf() else { return req_failed(link, req, "对方电脑不支持复制粘贴文件") };
     let job = if index == FILE_GET_ALL {
         match shelf.paths(clip) {
-            Some((paths, ours)) => Job::Batch { paths, purpose: Purpose::Fetch(req), ours },
+            Some((paths, ours)) => Job::Batch { paths, purpose: Purpose::Fetch(req), ours, dest_dir: None },
             None => return req_failed(link, req, CLIP_GONE),
         }
     } else {
@@ -1813,6 +2289,101 @@ fn serve_fetch(link: &Arc<Inner>, req: u32, paths: Vec<String>) {
         Ok(_) => req_failed(link, req, "没有选中任何文件"),
         Err(why) => req_failed(link, req, &why),
     }
+}
+
+fn send_op_res(link: &Arc<Inner>, req: u32, res: Result<(), String>) {
+    let (status, msg) = match &res {
+        Ok(()) => (0u8, ""),
+        Err(e) => (1u8, e.as_str()),
+    };
+    let mut w = Writer::with_capacity(8 + msg.len());
+    w.u32(req).u8(status).str16(msg);
+    link.send(FILE_OP_RES, &w.0);
+}
+
+fn valid_entry_name(name: &str) -> Result<(), String> {
+    let t = name.trim();
+    if t.is_empty() || t == "." || t == ".." || t.contains(['/', '\\', '\0']) {
+        return Err("名称无效".into());
+    }
+    #[cfg(windows)]
+    if t.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+        return Err("名称包含 Windows 不允许的字符".into());
+    }
+    Ok(())
+}
+
+fn is_root_path(p: &Path) -> bool {
+    p.as_os_str().is_empty() || p.parent().is_none() || p.file_name().is_none()
+}
+
+fn serve_mkdir(link: &Arc<Inner>, req: u32, parent: &str, name: &str) {
+    let Some(browse) = link.browse() else { return send_op_res(link, req, Err(NO_BROWSE.into())) };
+    if parent.trim().is_empty() {
+        return send_op_res(link, req, Err("请先进入一个具体文件夹再新建文件夹".into()));
+    }
+    if let Err(e) = valid_entry_name(name) {
+        return send_op_res(link, req, Err(e));
+    }
+    let res = (browse.access)().and_then(|_access| {
+        let dir = PathBuf::from(parent);
+        let target = dir.join(name.trim());
+        if target.exists() {
+            return Err("同名文件或文件夹已存在".into());
+        }
+        fs::create_dir(&target).map_err(|e| format!("无法新建文件夹：{}", io_why(&e)))
+    });
+    send_op_res(link, req, res);
+}
+
+fn serve_rename(link: &Arc<Inner>, req: u32, old_path: &str, new_name: &str) {
+    let Some(browse) = link.browse() else { return send_op_res(link, req, Err(NO_BROWSE.into())) };
+    if old_path.trim().is_empty() {
+        return send_op_res(link, req, Err("路径不能为空".into()));
+    }
+    if let Err(e) = valid_entry_name(new_name) {
+        return send_op_res(link, req, Err(e));
+    }
+    let old = PathBuf::from(old_path);
+    if is_root_path(&old) {
+        return send_op_res(link, req, Err("不能重命名磁盘根目录或顶层入口".into()));
+    }
+    let res = (browse.access)().and_then(|_access| {
+        let Some(parent) = old.parent() else {
+            return Err("不能重命名顶层目录".into());
+        };
+        let target = parent.join(new_name.trim());
+        if target.exists() {
+            return Err("同名文件或文件夹已存在".into());
+        }
+        fs::rename(&old, &target).map_err(|e| format!("重命名失败：{}", io_why(&e)))
+    });
+    send_op_res(link, req, res);
+}
+
+fn serve_delete(link: &Arc<Inner>, req: u32, paths: Vec<String>) {
+    let Some(browse) = link.browse() else { return send_op_res(link, req, Err(NO_BROWSE.into())) };
+    if paths.is_empty() {
+        return send_op_res(link, req, Err("没有选中任何文件".into()));
+    }
+    for p in &paths {
+        if p.trim().is_empty() || is_root_path(Path::new(p)) {
+            return send_op_res(link, req, Err("不能删除磁盘根目录或顶层目录".into()));
+        }
+    }
+    let res = (browse.access)().and_then(|_access| {
+        for p in &paths {
+            let path = PathBuf::from(p);
+            let md = fs::symlink_metadata(&path).map_err(|e| format!("删除「{p}」失败：{}", io_why(&e)))?;
+            if md.is_dir() {
+                fs::remove_dir_all(&path).map_err(|e| format!("删除「{p}」失败：{}", io_why(&e)))?;
+            } else {
+                fs::remove_file(&path).map_err(|e| format!("删除「{p}」失败：{}", io_why(&e)))?;
+            }
+        }
+        Ok(())
+    });
+    send_op_res(link, req, res);
 }
 
 // ---- browsing the host's files ----------------------------------------------------------
@@ -2453,7 +3024,10 @@ impl Transfers {
                 (a.done, a.total, a.rate, a.queued) = (*done, *total, *bytes_per_s, *queued);
                 true
             }
-            FileEvent::Done { dir, id, .. } | FileEvent::Failed { dir, id, .. } | FileEvent::Cancelled { dir, id, .. } => {
+            FileEvent::Done { dir, id, .. }
+            | FileEvent::Failed { dir, id, .. }
+            | FileEvent::Cancelled { dir, id, .. }
+            | FileEvent::Paused { dir, id, .. } => {
                 let n = self.active.len();
                 self.active.retain(|a| !(a.dir == *dir && a.id == *id));
                 self.active.len() != n
@@ -2837,9 +3411,12 @@ mod tests {
     fn end_of(rx: &Events, dir: Dir) -> FileEvent {
         loop {
             match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
-                e @ (FileEvent::Done { .. } | FileEvent::Failed { .. } | FileEvent::Cancelled { .. }) => {
+                e @ (FileEvent::Done { .. } | FileEvent::Failed { .. } | FileEvent::Cancelled { .. } | FileEvent::Paused { .. }) => {
                     let d = match &e {
-                        FileEvent::Done { dir, .. } | FileEvent::Failed { dir, .. } | FileEvent::Cancelled { dir, .. } => *dir,
+                        FileEvent::Done { dir, .. }
+                        | FileEvent::Failed { dir, .. }
+                        | FileEvent::Cancelled { dir, .. }
+                        | FileEvent::Paused { dir, .. } => *dir,
                         _ => unreachable!(),
                     };
                     if d == dir {
@@ -3683,6 +4260,119 @@ mod tests {
         assert_eq!(host.fetch_clip(clip.id).recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err(), "连接已断开");
 
         for d in [src, dst] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn large_file_resume_round_trip() {
+        let (src, dst) = (tmpdir("rsrc"), tmpdir("rdst"));
+        let total_len = (RESUME_THRESHOLD as usize) + (1 << 20) + 123;
+        let payload: Vec<u8> = (0..total_len).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let src_file = src.join("huge.bin");
+        fs::write(&src_file, &payload).unwrap();
+        let ms = modified_ms(&fs::metadata(&src_file).unwrap());
+
+        // Phase 1: partial receive (2 MiB) + pause leaves .uulanpart + .meta on disk.
+        let partial_written = 2 * 1024 * 1024usize;
+        {
+            let (mut raw, link, rx) = raw_peer(&dst);
+            link.set_mgmt(true);
+
+            let mut bh = Writer::default();
+            bh.u32(1).u32(1).u64(total_len as u64).str8("「huge.bin」").u8(FILE_FOR_SAVE);
+            write_msg(&mut raw, FILE_BATCH, &bh.0).unwrap();
+
+            let mut fb = Writer::default();
+            fb.u8(0).u64(total_len as u64).str16("huge.bin").u64(ms);
+            write_msg(&mut raw, FILE_BEGIN, &fb.0).unwrap();
+
+            let (ty, rbody) = read_msg(&mut raw).unwrap();
+            assert_eq!(ty, FILE_RESUME_REQ);
+            let mut rr = Reader::new(&rbody);
+            assert_eq!((rr.u32(), rr.u64()), (Some(1), Some(0)));
+
+            let mut ack = Writer::default();
+            ack.u32(1).u64(0);
+            write_msg(&mut raw, FILE_RESUME_ACK, &ack.0).unwrap();
+
+            for chunk in payload[..partial_written].chunks(FILE_CHUNK) {
+                write_msg(&mut raw, FILE_DATA, chunk).unwrap();
+            }
+            let mut end = Writer::default();
+            end.u32(1).u8(FILE_END_PAUSED);
+            write_msg(&mut raw, FILE_BATCH_END, &end.0).unwrap();
+
+            assert!(matches!(end_of(&rx, Dir::Recv), FileEvent::Paused { by_peer: true, .. }));
+            link.close();
+        }
+
+        let part = dst.join("huge.bin.uulanpart");
+        let meta = dst.join("huge.bin.uulanpart.meta");
+        assert!(part.exists(), "partial file should remain on pause");
+        assert!(meta.exists(), "resume metadata should remain on pause");
+        assert_eq!(fs::metadata(&part).unwrap().len(), partial_written as u64);
+
+        // Phase 2: full pair resumes from 2 MiB and produces an identical file.
+        let (viewer2, vrx2, host2, hrx2) = pair(to(&dst), to(&src));
+        viewer2.set_mgmt(true);
+        host2.set_mgmt(true);
+        assert!(viewer2.send(vec![src_file]));
+        match end_of(&hrx2, Dir::Recv) {
+            FileEvent::Done { items, .. } => assert_eq!(items, vec![dst.join("huge.bin")]),
+            other => panic!("expected Done after resume, got {other:?}"),
+        }
+        assert!(matches!(end_of(&vrx2, Dir::Send), FileEvent::Done { .. }));
+        assert_eq!(viewer2.last_resumed_offset(), partial_written as u64);
+        assert!(!part.exists() && !meta.exists());
+        assert_eq!(fs::read(dst.join("huge.bin")).unwrap(), payload);
+
+        viewer2.close();
+        for d in [src, dst] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn remote_dir_ops_and_send_to() {
+        let (src, host_root, viewer_dir) = (tmpdir("opsrc"), tmpdir("ophost"), tmpdir("opviewer"));
+        fs::write(src.join("upload.txt"), b"hello-upload").unwrap();
+
+        let (viewer, vrx, host, hrx) = pair(to(&host_root), to(&viewer_dir));
+        viewer.set_mgmt(true);
+        host.set_mgmt(true);
+        let top = host_root.clone();
+        host.set_browse(Arc::new(Browse::plain(move || place("根", &top, EntryKind::Place).into_iter().collect())));
+        let t = Duration::from_secs(10);
+
+        // Mkdir + validation
+        viewer.mkdir(&host_root.to_string_lossy(), "新建目录", t).unwrap();
+        assert!(host_root.join("新建目录").is_dir());
+        assert!(viewer.mkdir(&host_root.to_string_lossy(), "../bad", t).is_err());
+
+        // Targeted upload into the new folder
+        let sub = host_root.join("新建目录");
+        assert!(viewer.send_to(vec![src.join("upload.txt")], Some(sub.to_string_lossy().into_owned())));
+        assert!(matches!(end_of(&vrx, Dir::Send), FileEvent::Done { .. }));
+        assert!(matches!(end_of(&hrx, Dir::Recv), FileEvent::Done { .. }));
+        assert_eq!(fs::read(sub.join("upload.txt")).unwrap(), b"hello-upload");
+
+        // Rename & download_to
+        viewer.rename(&sub.join("upload.txt").to_string_lossy(), "renamed.txt", t).unwrap();
+        assert!(sub.join("renamed.txt").is_file() && !sub.join("upload.txt").exists());
+        let custom_local = viewer_dir.join("picked");
+        assert!(viewer.download_to(vec![sub.join("renamed.txt").to_string_lossy().into_owned()], Some(custom_local.clone())));
+        assert!(matches!(end_of(&vrx, Dir::Recv), FileEvent::Done { .. }));
+        assert_eq!(fs::read(custom_local.join("renamed.txt")).unwrap(), b"hello-upload");
+
+        // Delete & root safety check
+        viewer.delete(vec![sub.join("renamed.txt").to_string_lossy().into_owned()], t).unwrap();
+        assert!(!sub.join("renamed.txt").exists());
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        assert!(viewer.delete(vec![root.into()], t).is_err());
+
+        viewer.close();
+        for d in [src, host_root, viewer_dir] {
             let _ = fs::remove_dir_all(d);
         }
     }

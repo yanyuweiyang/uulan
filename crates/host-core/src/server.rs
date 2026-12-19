@@ -236,6 +236,9 @@ pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
         w.bytes(&ip.octets()).u8(kind);
     }
     w.u8(host.os());
+    if let Some(mac) = host.primary_mac() {
+        w.u8(1).bytes(&mac);
+    }
     w.0
 }
 

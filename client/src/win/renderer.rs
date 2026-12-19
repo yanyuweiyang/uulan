@@ -1,27 +1,198 @@
-//! D3D11 presentation: the decoder's NV12 surface is converted and scaled to the
-//! flip-model swap chain by the GPU's fixed-function video processor in one Blt.
+//! D3D11 presentation: the decoder's NV12/AYUV surface is converted and scaled to the
+//! flip-model swap chain by the GPU's fixed-function video processor in one Blt, with an
+//! optional Contrast-Adaptive Sharpening (CAS) pass for non-integer scaling and a GPU
+//! zoom/pan + live minimap overlay.
 
 use super::decoder::Decoded;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
-use windows::core::Interface;
-use windows::Win32::Foundation::{BOOL, HWND, RECT};
+use windows::core::{s, Interface, PCSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, RECT};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
+
+/// Local zoom & pan transform over the remote video picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self { zoom: 1.0, pan_x: 0.5, pan_y: 0.5 }
+    }
+}
+
+impl Viewport {
+    pub fn clamp(&mut self) {
+        if !self.zoom.is_finite() {
+            self.zoom = 1.0;
+        }
+        self.zoom = self.zoom.clamp(1.0, 4.0);
+        if self.zoom <= 1.001 {
+            self.zoom = 1.0;
+            self.pan_x = 0.5;
+            self.pan_y = 0.5;
+            return;
+        }
+        let half = 0.5 / self.zoom;
+        if !self.pan_x.is_finite() {
+            self.pan_x = 0.5;
+        }
+        if !self.pan_y.is_finite() {
+            self.pan_y = 0.5;
+        }
+        self.pan_x = self.pan_x.clamp(half, 1.0 - half);
+        self.pan_y = self.pan_y.clamp(half, 1.0 - half);
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom > 1.001
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn visible_uv_rect(&self) -> (f32, f32, f32, f32) {
+        let mut v = *self;
+        v.clamp();
+        let half = 0.5 / v.zoom;
+        (v.pan_x - half, v.pan_y - half, v.pan_x + half, v.pan_y + half)
+    }
+
+    /// Zooms by `factor` keeping the normalized screen point `(focus_u, focus_v)` stationary.
+    pub fn zoom_at(&mut self, factor: f32, focus_u: f32, focus_v: f32) {
+        let (u0, v0, u1, v1) = self.visible_uv_rect();
+        let fx = focus_u.clamp(0.0, 1.0);
+        let fy = focus_v.clamp(0.0, 1.0);
+        let anchor_u = u0 + fx * (u1 - u0);
+        let anchor_v = v0 + fy * (v1 - v0);
+        self.zoom = (self.zoom * factor).clamp(1.0, 4.0);
+        if self.zoom <= 1.001 {
+            self.reset();
+            return;
+        }
+        self.pan_x = anchor_u - (fx - 0.5) / self.zoom;
+        self.pan_y = anchor_v - (fy - 0.5) / self.zoom;
+        self.clamp();
+    }
+
+    /// Pans by a screen-pixel drag delta inside `dst`.
+    pub fn pan_by_pixels(&mut self, dx: i32, dy: i32, dst: RECT) {
+        if !self.is_zoomed() {
+            return;
+        }
+        let dw = (dst.right - dst.left).max(1) as f32;
+        let dh = (dst.bottom - dst.top).max(1) as f32;
+        self.pan_x -= (dx as f32 / dw) / self.zoom;
+        self.pan_y -= (dy as f32 / dh) / self.zoom;
+        self.clamp();
+    }
+
+    /// Maps client pixel `(x, y)` to normalized remote coordinates `(0..=65535)`.
+    pub fn client_to_norm(&self, client: (u32, u32), video: (u32, u32), x: i32, y: i32) -> (u16, u16) {
+        let r = self.video_rect(client, video);
+        let w = (r.right - r.left - 1).max(1) as f32;
+        let h = (r.bottom - r.top - 1).max(1) as f32;
+        let fx = ((x - r.left) as f32 / w).clamp(0.0, 1.0);
+        let fy = ((y - r.top) as f32 / h).clamp(0.0, 1.0);
+        let (u0, v0, u1, v1) = self.visible_uv_rect();
+        let u = (u0 + fx * (u1 - u0)).clamp(0.0, 1.0);
+        let v = (v0 + fy * (v1 - v0)).clamp(0.0, 1.0);
+        ((u * 65535.0).round() as u16, (v * 65535.0).round() as u16)
+    }
+
+    /// Destination rect in client pixels for the video area.
+    pub fn video_rect(&self, client: (u32, u32), video: (u32, u32)) -> RECT {
+        if self.is_zoomed() {
+            fit(client, video)
+        } else {
+            fit_exact(client, video)
+        }
+    }
+
+    /// Bottom-right live minimap rectangle when zoomed in.
+    pub fn minimap_rect(&self, client: (u32, u32), video: (u32, u32)) -> Option<RECT> {
+        if !self.is_zoomed() || client.0 < 360 || client.1 < 240 || video.0 == 0 || video.1 == 0 {
+            return None;
+        }
+        let max_w = (client.0 / 4).clamp(120, 180) as u64;
+        let max_h = (client.1 / 3).max(60) as u64;
+        let vw = video.0 as u64;
+        let vh = video.1 as u64;
+        let mut w = max_w;
+        let mut h = (w * vh / vw).max(1);
+        if h > max_h {
+            h = max_h;
+            w = (h * vw / vh).max(1);
+        }
+        let margin = 16i32;
+        let left = client.0 as i32 - margin - w as i32;
+        let top = client.1 as i32 - margin - h as i32;
+        if left < 8 || top < 8 {
+            return None;
+        }
+        Some(RECT { left, top, right: left + w as i32, bottom: top + h as i32 })
+    }
+
+    /// Updates pan center from a pointer position `(x, y)` inside `mm`.
+    pub fn pan_from_minimap(&mut self, mm: RECT, x: i32, y: i32) {
+        if !self.is_zoomed() {
+            return;
+        }
+        let w = (mm.right - mm.left).max(1) as f32;
+        let h = (mm.bottom - mm.top).max(1) as f32;
+        self.pan_x = ((x - mm.left) as f32 / w).clamp(0.0, 1.0);
+        self.pan_y = ((y - mm.top) as f32 / h).clamp(0.0, 1.0);
+        self.clamp();
+    }
+}
+
+/// True when the destination rect is an exact integer multiple (1x, 2x, 3x...) of `video / zoom`.
+pub fn is_exact_integer_scale(video: (u32, u32), dst: RECT, zoom: f32) -> bool {
+    let dw = (dst.right - dst.left).max(0) as f32;
+    let dh = (dst.bottom - dst.top).max(0) as f32;
+    if video.0 == 0 || video.1 == 0 || dw <= 0.0 || dh <= 0.0 {
+        return false;
+    }
+    let vis_w = video.0 as f32 / zoom.max(1.0);
+    let vis_h = video.1 as f32 / zoom.max(1.0);
+    let sx = dw / vis_w;
+    let sy = dh / vis_h;
+    let kx = sx.round();
+    let ky = sy.round();
+    kx >= 1.0 && (kx - ky).abs() < 0.01 && (sx - kx).abs() < 0.01 && (sy - ky).abs() < 0.01
+}
 
 pub struct Renderer {
     pub device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     swapchain: IDXGISwapChain1,
     tearing: bool,
+    waitable_flag: bool,
+    waitable: HANDLE,
     /// Wait for vblank when presenting (switchable during the session).
     pub vsync: bool,
+    /// Enable Contrast-Adaptive Sharpening on non-integer scaling.
+    pub sharpen: bool,
+    /// Active zoom/pan transform.
+    pub viewport: Viewport,
     size: (u32, u32),
     vp: Option<Vp>,
+    back_rtv: Option<ID3D11RenderTargetView>,
+    stage: Option<StageSurface>,
+    postfx: Option<PostFx>,
+    postfx_failed: bool,
 }
 
 // SAFETY: The D3D11 device is configured with `ID3D11Multithread::SetMultithreadProtected(true)`
@@ -33,9 +204,206 @@ struct Vp {
     en: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
     out: ID3D11VideoProcessorOutputView,
+    out_size: (u32, u32),
     inputs: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
     in_size: (u32, u32),
     in_format: DXGI_FORMAT,
+}
+
+struct StageSurface {
+    tex: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    vp_out: ID3D11VideoProcessorOutputView,
+    size: (u32, u32),
+}
+
+struct PostFx {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    params: ID3D11Buffer,
+    samp_linear: ID3D11SamplerState,
+    samp_point: ID3D11SamplerState,
+}
+
+#[repr(C)]
+struct FxParams {
+    uv_rect: [f32; 4],
+    tex_info: [f32; 4],
+    color: [f32; 4],
+}
+
+const POSTFX_SHADER: &str = r#"
+Texture2D<float4> tex0 : register(t0);
+SamplerState samp_lin : register(s0);
+SamplerState samp_pt  : register(s1);
+
+    cbuffer Params : register(b0) {
+    float4 uv_rect;
+    float4 tex_info; // x=1/w, y=1/h, z=sharpen_weight (e.g. 0.14), w=mode (0=cas_lin, 1=linear, 2=point, 3=solid, 4=bicubic+cas)
+    float4 color;
+};
+
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VsOut vs(uint id : SV_VertexID) {
+    VsOut o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = uv_rect.xy + p * uv_rect.zw;
+    return o;
+}
+
+float luma(float3 rgb) {
+    return dot(rgb, float3(0.299, 0.587, 0.114));
+}
+
+float3 sample_bicubic(float2 uv, float2 inv_size) {
+    float2 tex_size = 1.0 / max(inv_size, 1e-6);
+    float2 pos = uv * tex_size;
+    float2 center = floor(pos - 0.5) + 0.5;
+    float2 f = pos - center;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 tc12 = (center + w2 / max(w12, 1e-5)) * inv_size;
+    float2 tc0 = (center - 1.0) * inv_size;
+    float2 tc3 = (center + 2.0) * inv_size;
+
+    float wy0 = w12.x * w0.y;
+    float wx0 = w0.x * w12.y;
+    float wcc = w12.x * w12.y;
+    float wx3 = w3.x * w12.y;
+    float wy3 = w12.x * w3.y;
+
+    float3 r =
+        tex0.SampleLevel(samp_lin, float2(tc12.x, tc0.y), 0).rgb * wy0 +
+        tex0.SampleLevel(samp_lin, float2(tc0.x, tc12.y), 0).rgb * wx0 +
+        tex0.SampleLevel(samp_lin, float2(tc12.x, tc12.y), 0).rgb * wcc +
+        tex0.SampleLevel(samp_lin, float2(tc3.x, tc12.y), 0).rgb * wx3 +
+        tex0.SampleLevel(samp_lin, float2(tc12.x, tc3.y), 0).rgb * wy3;
+    return saturate(r / max(wy0 + wx0 + wcc + wx3 + wy3, 1e-5));
+}
+
+float4 ps(VsOut i) : SV_Target {
+    if (tex_info.w > 2.5 && tex_info.w < 3.5) {
+        return color;
+    }
+    if (tex_info.w > 3.5) {
+        float3 c = sample_bicubic(i.uv, tex_info.xy);
+        if (tex_info.z <= 0.001) {
+            return float4(c, 1.0);
+        }
+        float3 n = tex0.SampleLevel(samp_lin, i.uv + float2(0.0, -tex_info.y), 0).rgb;
+        float3 s = tex0.SampleLevel(samp_lin, i.uv + float2(0.0,  tex_info.y), 0).rgb;
+        float3 w = tex0.SampleLevel(samp_lin, i.uv + float2(-tex_info.x, 0.0), 0).rgb;
+        float3 e = tex0.SampleLevel(samp_lin, i.uv + float2( tex_info.x, 0.0), 0).rgb;
+        float lc = luma(c);
+        float mn = min(lc, min(min(luma(n), luma(s)), min(luma(w), luma(e))));
+        float mx = max(lc, max(max(luma(n), luma(s)), max(luma(w), luma(e))));
+        float amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
+        float weight = -sqrt(amp) * clamp(tex_info.z, 0.0, 0.18);
+        return float4(saturate((c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight)), 1.0);
+    }
+    if (tex_info.w > 1.5) {
+        return float4(tex0.SampleLevel(samp_pt, i.uv, 0).rgb, 1.0);
+    }
+    if (tex_info.w > 0.5) {
+        return float4(tex0.SampleLevel(samp_lin, i.uv, 0).rgb, 1.0);
+    }
+    float3 c = tex0.SampleLevel(samp_lin, i.uv, 0).rgb;
+    float3 n = tex0.SampleLevel(samp_lin, i.uv + float2(0.0, -tex_info.y), 0).rgb;
+    float3 s = tex0.SampleLevel(samp_lin, i.uv + float2(0.0,  tex_info.y), 0).rgb;
+    float3 w = tex0.SampleLevel(samp_lin, i.uv + float2(-tex_info.x, 0.0), 0).rgb;
+    float3 e = tex0.SampleLevel(samp_lin, i.uv + float2( tex_info.x, 0.0), 0).rgb;
+
+    float lc = luma(c);
+    float mn = min(lc, min(min(luma(n), luma(s)), min(luma(w), luma(e))));
+    float mx = max(lc, max(max(luma(n), luma(s)), max(luma(w), luma(e))));
+    float amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
+    float weight = -sqrt(amp) * clamp(tex_info.z, 0.0, 0.18);
+    float3 out_rgb = saturate((c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight));
+    return float4(out_rgb, 1.0);
+}
+"#;
+
+unsafe fn compile_fx(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    let mut code = None;
+    let mut errors = None;
+    let r = D3DCompile(
+        POSTFX_SHADER.as_ptr() as *const _,
+        POSTFX_SHADER.len(),
+        PCSTR::null(),
+        None,
+        None,
+        entry,
+        target,
+        0,
+        0,
+        &mut code,
+        Some(&mut errors),
+    );
+    if let Err(e) = r {
+        let msg = errors
+            .map(|b: ID3DBlob| {
+                String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()))
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        return Err(anyhow!("compiling PostFx shader: {e} {msg}"));
+    }
+    let b = code.ok_or_else(|| anyhow!("no shader code"))?;
+    Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
+}
+
+impl PostFx {
+    unsafe fn new(device: &ID3D11Device) -> Result<Self> {
+        let vs_code = compile_fx(s!("vs"), s!("vs_4_0"))?;
+        let ps_code = compile_fx(s!("ps"), s!("ps_4_0"))?;
+        let mut vs = None;
+        device.CreateVertexShader(&vs_code, None, Some(&mut vs)).context("PostFx vs")?;
+        let mut ps = None;
+        device.CreatePixelShader(&ps_code, None, Some(&mut ps)).context("PostFx ps")?;
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<FxParams>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut params = None;
+        device.CreateBuffer(&cb_desc, None, Some(&mut params)).context("PostFx cbuffer")?;
+        let mk_samp = |filter: D3D11_FILTER| -> Result<ID3D11SamplerState> {
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: filter,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut s = None;
+            device.CreateSamplerState(&sd, Some(&mut s)).context("PostFx sampler")?;
+            Ok(s.unwrap())
+        };
+        let samp_linear = mk_samp(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
+        let samp_point = mk_samp(D3D11_FILTER_MIN_MAG_MIP_POINT)?;
+        Ok(Self {
+            vs: vs.unwrap(),
+            ps: ps.unwrap(),
+            params: params.unwrap(),
+            samp_linear,
+            samp_point,
+        })
+    }
 }
 
 /// Largest rect with the video's aspect ratio centred in the client area.
@@ -63,7 +431,18 @@ pub fn fit_exact(client: (u32, u32), video: (u32, u32)) -> RECT {
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND, size: (u32, u32), vsync: bool) -> Result<Self> {
+    fn swapchain_flags(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+        let mut f = 0u32;
+        if tearing {
+            f |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+        }
+        if waitable {
+            f |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+        }
+        DXGI_SWAP_CHAIN_FLAG(f as i32)
+    }
+
+    pub fn new(hwnd: HWND, size: (u32, u32), vsync: bool, sharpen: bool) -> Result<Self> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
@@ -104,7 +483,7 @@ impl Renderer {
                 );
             }
             let tearing = tearing.as_bool();
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size.0.max(1),
                 Height: size.1.max(1),
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -114,16 +493,57 @@ impl Renderer {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                Flags: if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
+                Flags: Self::swapchain_flags(tearing, true).0 as u32,
                 ..Default::default()
             };
-            let swapchain = factory
-                .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
-                .context("CreateSwapChainForHwnd")?;
+            let (swapchain, waitable_flag) = match factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) {
+                Ok(sc) => (sc, true),
+                Err(_) => {
+                    desc.Flags = Self::swapchain_flags(tearing, false).0 as u32;
+                    let sc = factory
+                        .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
+                        .context("CreateSwapChainForHwnd")?;
+                    (sc, false)
+                }
+            };
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES);
-            super::log_crumb(&format!("swapchain_ok {}x{} tearing={}", desc.Width, desc.Height, tearing));
+            let waitable = if waitable_flag {
+                if let Ok(sc2) = swapchain.cast::<IDXGISwapChain2>() {
+                    let _ = sc2.SetMaximumFrameLatency(1);
+                    sc2.GetFrameLatencyWaitableObject()
+                } else {
+                    HANDLE::default()
+                }
+            } else {
+                HANDLE::default()
+            };
+            super::log_crumb(&format!(
+                "swapchain_ok {}x{} tearing={} waitable={}",
+                desc.Width,
+                desc.Height,
+                tearing,
+                !waitable.is_invalid() && !waitable.0.is_null()
+            ));
 
-            Ok(Renderer { device, vdev, vctx, swapchain, tearing, vsync, size: (desc.Width, desc.Height), vp: None })
+            Ok(Renderer {
+                device,
+                ctx,
+                vdev,
+                vctx,
+                swapchain,
+                tearing,
+                waitable_flag,
+                waitable,
+                vsync,
+                sharpen,
+                viewport: Viewport::default(),
+                size: (desc.Width, desc.Height),
+                vp: None,
+                back_rtv: None,
+                stage: None,
+                postfx: None,
+                postfx_failed: false,
+            })
         }
     }
 
@@ -135,9 +555,11 @@ impl Renderer {
         if size.0 == 0 || size.1 == 0 || size == self.size {
             return Ok(());
         }
-        self.vp = None; // releases the back-buffer view
+        // Release every reference to swapchain buffer 0 before ResizeBuffers.
+        self.vp = None;
+        self.back_rtv = None;
         unsafe {
-            let flags = if self.tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+            let flags = Self::swapchain_flags(self.tearing, self.waitable_flag);
             self.swapchain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, flags).context("ResizeBuffers")?;
         }
         self.size = size;
@@ -150,19 +572,21 @@ impl Renderer {
         }
     }
 
-    unsafe fn ensure_vp(&mut self, in_size: (u32, u32), in_format: DXGI_FORMAT) -> Result<()> {
-        if self.vp.as_ref().is_some_and(|v| v.in_size == in_size && v.in_format == in_format) {
+    unsafe fn ensure_vp(&mut self, in_size: (u32, u32), in_format: DXGI_FORMAT, out_size: (u32, u32)) -> Result<()> {
+        let out_size = (out_size.0.max(1), out_size.1.max(1));
+        if self.vp.as_ref().is_some_and(|v| v.in_size == in_size && v.in_format == in_format && v.out_size == out_size) {
             return Ok(());
         }
         self.vp = None;
+        self.stage = None;
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
             InputWidth: in_size.0,
             InputHeight: in_size.1,
             OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-            OutputWidth: self.size.0,
-            OutputHeight: self.size.1,
+            OutputWidth: out_size.0,
+            OutputHeight: out_size.1,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
         };
         let en = self.vdev.CreateVideoProcessorEnumerator(&desc).context("CreateVideoProcessorEnumerator")?;
@@ -198,18 +622,175 @@ impl Renderer {
         v.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
         v.VideoProcessorSetOutputTargetRect(&vp, false, None);
 
-        self.vp = Some(Vp { en, vp, out: out.unwrap(), inputs: HashMap::new(), in_size, in_format });
+        self.vp = Some(Vp { en, vp, out: out.unwrap(), out_size, inputs: HashMap::new(), in_size, in_format });
         Ok(())
+    }
+
+    unsafe fn ensure_back_rtv(&mut self) -> Result<ID3D11RenderTargetView> {
+        if let Some(rtv) = &self.back_rtv {
+            return Ok(rtv.clone());
+        }
+        let back: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
+        let mut rtv = None;
+        self.device.CreateRenderTargetView(&back, None, Some(&mut rtv)).context("CreateRenderTargetView")?;
+        let rtv = rtv.unwrap();
+        self.back_rtv = Some(rtv.clone());
+        Ok(rtv)
+    }
+
+    unsafe fn ensure_stage(&mut self, size: (u32, u32), en: &ID3D11VideoProcessorEnumerator) -> Result<()> {
+        let size = (size.0.max(1), size.1.max(1));
+        if self.stage.as_ref().is_some_and(|s| s.size == size) {
+            return Ok(());
+        }
+        self.stage = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.0,
+            Height: size.1,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        self.device.CreateTexture2D(&desc, None, Some(&mut tex)).context("stage texture")?;
+        let tex = tex.unwrap();
+        let mut srv = None;
+        self.device.CreateShaderResourceView(&tex, None, Some(&mut srv)).context("stage srv")?;
+        let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+        };
+        let mut vp_out = None;
+        self.vdev
+            .CreateVideoProcessorOutputView(&tex, en, &ovd, Some(&mut vp_out))
+            .context("stage vp_out")?;
+        self.stage = Some(StageSurface {
+            tex,
+            srv: srv.unwrap(),
+            vp_out: vp_out.unwrap(),
+            size,
+        });
+        Ok(())
+    }
+
+    unsafe fn ensure_postfx(&mut self) -> bool {
+        if self.postfx.is_some() {
+            return true;
+        }
+        if self.postfx_failed {
+            return false;
+        }
+        match PostFx::new(&self.device) {
+            Ok(fx) => {
+                self.postfx = Some(fx);
+                true
+            }
+            Err(e) => {
+                super::log_crumb(&format!("postfx_disabled {e:#}"));
+                self.postfx_failed = true;
+                false
+            }
+        }
+    }
+
+    unsafe fn draw_fx_quad(
+        ctx: &ID3D11DeviceContext,
+        fx: &PostFx,
+        rect: RECT,
+        uv: (f32, f32, f32, f32),
+        tex_size: (u32, u32),
+        mode: f32,
+        sharpen_weight: f32,
+        color: [f32; 4],
+    ) {
+        let w = (rect.right - rect.left).max(1) as f32;
+        let h = (rect.bottom - rect.top).max(1) as f32;
+        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            TopLeftX: rect.left as f32,
+            TopLeftY: rect.top as f32,
+            Width: w,
+            Height: h,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]));
+        let params = FxParams {
+            uv_rect: [uv.0, uv.1, uv.2 - uv.0, uv.3 - uv.1],
+            tex_info: [1.0 / tex_size.0.max(1) as f32, 1.0 / tex_size.1.max(1) as f32, sharpen_weight, mode],
+            color,
+        };
+        ctx.UpdateSubresource(&fx.params, 0, None, &params as *const _ as *const _, 0, 0);
+        ctx.Draw(3, 0);
+    }
+
+    unsafe fn draw_rect_outline(
+        ctx: &ID3D11DeviceContext,
+        fx: &PostFx,
+        r: RECT,
+        t: i32,
+        color: [f32; 4],
+    ) {
+        let rw = r.right - r.left;
+        let rh = r.bottom - r.top;
+        if rw <= 0 || rh <= 0 {
+            return;
+        }
+        let t = t.max(1);
+        let edges = [
+            RECT { left: r.left, top: r.top, right: r.right, bottom: (r.top + t).min(r.bottom) },
+            RECT { left: r.left, top: (r.bottom - t).max(r.top), right: r.right, bottom: r.bottom },
+            RECT { left: r.left, top: r.top, right: (r.left + t).min(r.right), bottom: r.bottom },
+            RECT { left: (r.right - t).max(r.left), top: r.top, right: r.right, bottom: r.bottom },
+        ];
+        for e in edges {
+            if e.right > e.left && e.bottom > e.top {
+                Self::draw_fx_quad(ctx, fx, e, (0.0, 0.0, 1.0, 1.0), (1, 1), 3.0, 0.0, color);
+            }
+        }
     }
 
     /// Draws a decoded picture (`video` = picture size) letterboxed into the window and presents.
     pub fn draw(&mut self, d: &Decoded, video: (u32, u32)) -> Result<()> {
         unsafe {
+            if !self.waitable.is_invalid() && !self.waitable.0.is_null() {
+                WaitForSingleObjectEx(self.waitable, 16, false);
+            }
             let mut td = D3D11_TEXTURE2D_DESC::default();
             d.texture.GetDesc(&mut td);
-            self.ensure_vp((td.Width, td.Height), td.Format)?;
-            let vp = self.vp.as_mut().unwrap();
+            let dst = self.viewport.video_rect(self.size, video);
+            let dst_w = (dst.right - dst.left).max(1) as u32;
+            let dst_h = (dst.bottom - dst.top).max(1) as u32;
+            let zoomed = self.viewport.is_zoomed();
+            let int_scale = is_exact_integer_scale(video, dst, self.viewport.zoom);
+            let use_bicubic = !int_scale && dst_w * 2 >= video.0 && dst_h * 2 >= video.1;
+            let want_fx = zoomed || use_bicubic || (self.sharpen && !int_scale);
+            let use_fx = want_fx && self.ensure_postfx();
 
+            let stage_size = if !use_fx {
+                self.size
+            } else if zoomed || use_bicubic {
+                (video.0.max(1), video.1.max(1))
+            } else {
+                (dst_w, dst_h)
+            };
+
+            self.ensure_vp((td.Width, td.Height), td.Format, stage_size)?;
+            if use_fx {
+                let en = self.vp.as_ref().unwrap().en.clone();
+                if let Err(e) = self.ensure_stage(stage_size, &en) {
+                    super::log_crumb(&format!("stage_disabled {e:#}"));
+                    self.stage = None;
+                    if stage_size != self.size {
+                        self.ensure_vp((td.Width, td.Height), td.Format, self.size)?;
+                    }
+                }
+            }
+
+            let vp = self.vp.as_mut().unwrap();
             let key = (d.texture.as_raw() as usize, d.index);
             if !vp.inputs.contains_key(&key) {
                 if vp.inputs.len() > 64 {
@@ -237,9 +818,6 @@ impl Renderer {
                 right: video.0.min(td.Width) as i32,
                 bottom: video.1.min(td.Height) as i32,
             };
-            let dst = fit_exact(self.size, video);
-            self.vctx.VideoProcessorSetStreamSourceRect(&vp.vp, 0, true, Some(&src));
-            self.vctx.VideoProcessorSetStreamDestRect(&vp.vp, 0, true, Some(&dst));
 
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -254,9 +832,76 @@ impl Renderer {
                 pInputSurfaceRight: ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             };
-            let r = self.vctx.VideoProcessorBlt(&vp.vp, &vp.out, 0, std::slice::from_ref(&stream));
-            ManuallyDrop::drop(&mut stream.pInputSurface);
-            r.context("VideoProcessorBlt")?;
+
+            let can_fx = use_fx && self.stage.is_some();
+            if can_fx {
+                let stage = self.stage.as_ref().unwrap();
+                let stage_rect = RECT { left: 0, top: 0, right: stage.size.0 as i32, bottom: stage.size.1 as i32 };
+                self.vctx.VideoProcessorSetStreamSourceRect(&vp.vp, 0, true, Some(&src));
+                self.vctx.VideoProcessorSetStreamDestRect(&vp.vp, 0, true, Some(&stage_rect));
+                let r = self.vctx.VideoProcessorBlt(&vp.vp, &stage.vp_out, 0, std::slice::from_ref(&stream));
+                ManuallyDrop::drop(&mut stream.pInputSurface);
+                r.context("VideoProcessorBlt (stage)")?;
+
+                let rtv = self.ensure_back_rtv()?;
+                let fx = self.postfx.as_ref().unwrap();
+                let srv = self.stage.as_ref().unwrap().srv.clone();
+                let stage_sz = self.stage.as_ref().unwrap().size;
+
+                let ctx = &self.ctx;
+                ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                ctx.IASetInputLayout(None);
+                ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.VSSetShader(&fx.vs, None);
+                ctx.PSSetShader(&fx.ps, None);
+                ctx.VSSetConstantBuffers(0, Some(&[Some(fx.params.clone())]));
+                ctx.PSSetConstantBuffers(0, Some(&[Some(fx.params.clone())]));
+                ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+                ctx.PSSetSamplers(0, Some(&[Some(fx.samp_linear.clone()), Some(fx.samp_point.clone())]));
+                ctx.RSSetState(None);
+                ctx.OMSetBlendState(None, None, 0xffff_ffff);
+                ctx.OMSetDepthStencilState(None, 0);
+                ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+
+                let uv = self.viewport.visible_uv_rect();
+                let (mode, weight) = if int_scale {
+                    (2.0, 0.0) // exact integer pixel scale: point sample, zero ringing
+                } else if use_bicubic {
+                    (4.0, if self.sharpen { 0.12 } else { 0.0 }) // 5-tap Catmull-Rom Bicubic (+ optional CAS)
+                } else if self.sharpen {
+                    (0.0, 0.14) // CAS sharpening on sub-0.5x downscale
+                } else {
+                    (1.0, 0.0) // linear sample
+                };
+                Self::draw_fx_quad(ctx, fx, dst, uv, stage_sz, mode, weight, [0.0; 4]);
+
+                if let Some(mm) = self.viewport.minimap_rect(self.size, video) {
+                    // Subtle border around the minimap, then full frame, then bright viewport indicator.
+                    let outer = RECT { left: mm.left - 2, top: mm.top - 2, right: mm.right + 2, bottom: mm.bottom + 2 };
+                    Self::draw_rect_outline(ctx, fx, outer, 2, [0.85, 0.88, 0.94, 1.0]);
+                    Self::draw_fx_quad(ctx, fx, mm, (0.0, 0.0, 1.0, 1.0), stage_sz, 1.0, 0.0, [0.0; 4]);
+                    let mw = (mm.right - mm.left) as f32;
+                    let mh = (mm.bottom - mm.top) as f32;
+                    let box_rect = RECT {
+                        left: mm.left + (uv.0 * mw).round() as i32,
+                        top: mm.top + (uv.1 * mh).round() as i32,
+                        right: mm.left + (uv.2 * mw).round() as i32,
+                        bottom: mm.top + (uv.3 * mh).round() as i32,
+                    };
+                    Self::draw_rect_outline(ctx, fx, box_rect, 2, [0.22, 0.78, 1.0, 1.0]);
+                }
+
+                // Unbind SRV/RTV so VideoProcessorBlt on the next frame never sees a resource hazard.
+                ctx.OMSetRenderTargets(None, None);
+                ctx.PSSetShaderResources(0, Some(&[None]));
+            } else {
+                // Fast path: 1:1 / integer scale or sharpen disabled -> single direct VideoProcessorBlt.
+                self.vctx.VideoProcessorSetStreamSourceRect(&vp.vp, 0, true, Some(&src));
+                self.vctx.VideoProcessorSetStreamDestRect(&vp.vp, 0, true, Some(&dst));
+                let r = self.vctx.VideoProcessorBlt(&vp.vp, &vp.out, 0, std::slice::from_ref(&stream));
+                ManuallyDrop::drop(&mut stream.pInputSurface);
+                r.context("VideoProcessorBlt")?;
+            }
 
             let (interval, flags) = if self.vsync {
                 (1, DXGI_PRESENT(0))
@@ -268,5 +913,84 @@ impl Renderer {
             self.swapchain.Present(interval, flags).ok().context("Present")?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if !self.waitable.is_invalid() && !self.waitable.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.waitable);
+            }
+            self.waitable = HANDLE::default();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewport_clamp_and_uv_rect() {
+        let mut vp = Viewport { zoom: 2.0, pan_x: 0.0, pan_y: 1.0 };
+        vp.clamp();
+        assert_eq!(vp.zoom, 2.0);
+        assert!((vp.pan_x - 0.25).abs() < 1e-5);
+        assert!((vp.pan_y - 0.75).abs() < 1e-5);
+        let (u0, v0, u1, v1) = vp.visible_uv_rect();
+        assert!((u0 - 0.0).abs() < 1e-5 && (u1 - 0.5).abs() < 1e-5);
+        assert!((v0 - 0.5).abs() < 1e-5 && (v1 - 1.0).abs() < 1e-5);
+
+        vp.zoom = 0.5;
+        vp.clamp();
+        assert_eq!(vp, Viewport::default());
+    }
+
+    #[test]
+    fn viewport_client_to_norm_maps_zoomed_region() {
+        let mut vp = Viewport { zoom: 2.0, pan_x: 0.75, pan_y: 0.25 };
+        vp.clamp();
+        // Top-left of video area maps to (0.5, 0.0) in full video when panned to top-right quadrant.
+        let (nx, ny) = vp.client_to_norm((1920, 1080), (1920, 1080), 0, 0);
+        assert!((nx as i32 - 32768).abs() <= 2);
+        assert_eq!(ny, 0);
+        // Bottom-right maps to (1.0, 0.5).
+        let (nx, ny) = vp.client_to_norm((1920, 1080), (1920, 1080), 1919, 1079);
+        assert_eq!(nx, 65535);
+        assert!((ny as i32 - 32768).abs() <= 2);
+    }
+
+    #[test]
+    fn minimap_rect_and_pan() {
+        let mut vp = Viewport::default();
+        assert!(vp.minimap_rect((1920, 1080), (1920, 1080)).is_none());
+        vp.zoom = 2.0;
+        let mm = vp.minimap_rect((1920, 1080), (1920, 1080)).unwrap();
+        assert_eq!(mm.right, 1920 - 16);
+        assert_eq!(mm.bottom, 1080 - 16);
+        assert_eq!(mm.right - mm.left, 180);
+        vp.pan_from_minimap(mm, mm.left, mm.top);
+        assert!((vp.pan_x - 0.25).abs() < 1e-5);
+        assert!((vp.pan_y - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn integer_scale_detection() {
+        let dst_1x = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert!(is_exact_integer_scale((1920, 1080), dst_1x, 1.0));
+        let dst_2x = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        assert!(is_exact_integer_scale((1920, 1080), dst_2x, 1.0));
+        assert!(is_exact_integer_scale((3840, 2160), dst_2x, 2.0));
+        let dst_frac = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        assert!(!is_exact_integer_scale((1920, 1080), dst_frac, 1.0));
+    }
+
+    #[test]
+    fn postfx_shader_compiles_for_all_modes() {
+        unsafe {
+            assert!(!compile_fx(s!("vs"), s!("vs_4_0")).unwrap().is_empty());
+            assert!(!compile_fx(s!("ps"), s!("ps_4_0")).unwrap().is_empty());
+        }
     }
 }

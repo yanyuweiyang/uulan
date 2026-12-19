@@ -237,8 +237,8 @@ fn protect(dir: &Path) {
 
 const FIREWALL_RULE: &str = "uulan 被控服务";
 
-/// A process in the background gets no firewall prompt: allow the installed exe in (private and
-/// domain networks, like the prompt's default; not public ones).
+/// A process in the background gets no firewall prompt: allow the installed exe in across all
+/// network profiles (including public/campus LANs).
 fn firewall(add: bool) {
     use std::os::windows::process::CommandExt;
     let netsh = |args: Vec<String>| {
@@ -258,7 +258,7 @@ fn firewall(add: bool) {
             "action=allow".into(),
             format!("program={}", installed_exe().display()),
             "enable=yes".into(),
-            "profile=private,domain".into(),
+            "profile=any".into(),
         ]);
         netsh(a);
     }

@@ -18,6 +18,8 @@ pub struct Found {
     /// OS_MAC / OS_WINDOWS.
     #[allow(dead_code)]
     pub os: u8,
+    /// Primary physical MAC address reported by newer hosts (for WOL).
+    pub mac: Option<[u8; 6]>,
 }
 
 /// This machine's IPv4 addresses with their link kind (1 wired, 2 Wi-Fi, 0 other), for the
@@ -63,6 +65,11 @@ fn kind_name(k: u8) -> &'static str {
         2 => "Wi-Fi",
         _ => "",
     }
+}
+
+/// Broadcast addresses of every up IPv4 interface, plus the limited broadcast.
+pub fn broadcast_targets() -> Vec<Ipv4Addr> {
+    targets()
 }
 
 /// Broadcast addresses of every up IPv4 interface, plus the limited broadcast.
@@ -239,6 +246,69 @@ fn local_nets() -> Vec<LocalNet> {
     out
 }
 
+/// Primary physical MAC address of this machine (wired Ethernet preferred over Wi-Fi).
+#[cfg(windows)]
+pub fn primary_mac() -> Option<[u8; 6]> {
+    use windows::Win32::NetworkManagement::IpHelper::*;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+    unsafe {
+        let mut size = 32 * 1024u32;
+        let mut buf = vec![0u8; size as usize];
+        let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut r = GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut _), &mut size);
+        if r == 111 {
+            buf = vec![0u8; size as usize];
+            r = GetAdaptersAddresses(AF_INET.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut _), &mut size);
+        }
+        if r != 0 {
+            return None;
+        }
+        let mut best: Option<(u8, [u8; 6])> = None;
+        let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !a.is_null() {
+            if (*a).OperStatus == IfOperStatusUp && (*a).PhysicalAddressLength == 6 {
+                let mut has_lan_ip = false;
+                let mut u = (*a).FirstUnicastAddress;
+                while !u.is_null() {
+                    let sa = (*u).Address.lpSockaddr;
+                    if !sa.is_null() && (*sa).sa_family == AF_INET {
+                        let sin = &*(sa as *const SOCKADDR_IN);
+                        let ip = u32::from_be(sin.sin_addr.S_un.S_addr);
+                        if (ip >> 24) != 127 && (ip >> 16) != 0xA9FE {
+                            has_lan_ip = true;
+                            break;
+                        }
+                    }
+                    u = (*u).Next;
+                }
+                if has_lan_ip {
+                    let adapter = &*a;
+                    let mut mac = [0u8; 6];
+                    mac.copy_from_slice(&adapter.PhysicalAddress[..6]);
+                    if mac != [0u8; 6] {
+                        let prio = match (*a).IfType {
+                            6 => 0,  // Ethernet
+                            71 => 1, // Wi-Fi
+                            _ => 2,
+                        };
+                        if best.map_or(true, |(bp, _)| prio < bp) {
+                            best = Some((prio, mac));
+                        }
+                    }
+                }
+            }
+            a = (*a).Next;
+        }
+        best.map(|(_, m)| m)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn primary_mac() -> Option<[u8; 6]> {
+    None
+}
+
 fn parse_reply(p: &[u8], from: Ipv4Addr) -> Option<Found> {
     let mut r = Reader::new(p);
     let (magic, ty, _, _) = (r.u16()?, r.u8()?, r.u8()?, r.u32()?);
@@ -256,8 +326,14 @@ fn parse_reply(p: &[u8], from: Ipv4Addr) -> Option<Found> {
     }
     // Then the host OS (absent from Mac hosts that predate it).
     let os = r.u8().unwrap_or(OS_MAC);
+    // Optional MAC address trailer (u8(1) + 6 bytes).
+    let mac = if r.u8() == Some(1) {
+        r.bytes(6).and_then(|b| b.try_into().ok())
+    } else {
+        None
+    };
     let mac_via = links.iter().find(|(ip, _)| *ip == from).map(|(_, k)| kind_name(*k)).unwrap_or("");
-    Some(Found { addr: from, version, port, name, displays, via: "", mac_via, os })
+    Some(Found { addr: from, version, port, name, displays, via: "", mac_via, os, mac })
 }
 
 fn request() -> Vec<u8> {
@@ -575,5 +651,22 @@ mod tests {
         let host = fake_host("by name");
         let found = search(NOBODY, &[("mac.example", host)], WAIT, |_, p| vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, p)]);
         assert!(found.iter().any(|f| f.name == "by name"), "{found:?}");
+    }
+
+    #[test]
+    fn d_reply_with_and_without_mac() {
+        let mut w = Writer::default();
+        w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(47800).str8("win-pc");
+        write_displays(&mut w, &[DisplayInfo { id: 1, width: 1920, height: 1080, main: true, name: "Main".into() }]);
+        w.u8(1).bytes(&[192, 168, 1, 10]).u8(1).u8(OS_WINDOWS);
+
+        let ip: Ipv4Addr = "192.168.1.10".parse().unwrap();
+        let legacy = parse_reply(&w.0, ip).expect("legacy reply");
+        assert_eq!(legacy.mac, None);
+        assert_eq!(legacy.os, OS_WINDOWS);
+
+        w.u8(1).bytes(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        let with_mac = parse_reply(&w.0, ip).expect("reply with mac");
+        assert_eq!(with_mac.mac, Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]));
     }
 }

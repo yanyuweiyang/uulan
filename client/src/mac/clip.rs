@@ -69,6 +69,7 @@ pub unsafe extern "C" fn uulan_clip_changed(
     let (code, body) = match todo {
         Do::Nothing => (0, None),
         Do::Text(t) => (1, Some(t.into_bytes())),
+        Do::Html { plain, .. } | Do::Rtf { plain, .. } => (1, Some(plain.into_bytes())),
         Do::Files(f) => (2, serde_json::to_vec(&f).ok()),
         Do::Picture(png) => (3, Some(png)),
         Do::PutBack(png) => (4, Some(png)),

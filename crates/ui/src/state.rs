@@ -39,6 +39,19 @@ pub enum Msg {
     UpdateChecked(Result<Option<Update>, String>),
     /// In-app installer progress or result (update.rs).
     UpdateInstall(InstallStage),
+    WakeTick { addr: String, port: u16, elapsed: u8 },
+    WakeOnline { addr: String, port: u16, connect: Option<SessionRequest> },
+    WakeTimeout { addr: String, port: u16, name: String },
+    WakeError(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct WakeTask {
+    pub addr: String,
+    pub port: u16,
+    pub name: String,
+    pub elapsed_secs: u8,
+    pub cancel: Arc<AtomicBool>,
 }
 
 /// 检查更新：后台定时查（update::spawn），也能在「关于」里手动查。
@@ -172,6 +185,8 @@ pub struct AppState {
     pub autostart: Option<bool>,
     pub autostart_busy: bool,
     pub autostart_error: Option<String>,
+    pub waking: Option<WakeTask>,
+    pub last_failed_target: Option<(String, u16)>,
     tx: mpsc::UnboundedSender<Msg>,
     _rx: Task<()>,
 }
@@ -286,6 +301,8 @@ impl AppState {
             autostart,
             autostart_busy: false,
             autostart_error: None,
+            waking: None,
+            last_failed_target: None,
             tx,
             _rx: rx_task,
         }
@@ -317,6 +334,8 @@ impl AppState {
             autostart: None,
             autostart_busy: false,
             autostart_error: None,
+            waking: None,
+            last_failed_target: None,
             tx,
             _rx: rx_task,
         }
@@ -345,7 +364,21 @@ impl AppState {
 
     fn handle(&mut self, m: Msg, cx: &mut Context<Self>) {
         match m {
-            Msg::Found(f) => self.found = f,
+            Msg::Found(f) => {
+                let mut changed = false;
+                for item in &f {
+                    if let Some(mac) = item.mac {
+                        let mac_str = uulan_core::wol::format_mac(mac);
+                        if self.cfg.update_host_mac(&item.addr.to_string(), item.port, Some(mac_str)) {
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.cfg.save();
+                }
+                self.found = f;
+            }
             Msg::Scanning(b) => self.scanning = b,
             Msg::Hevc(b) => self.hevc = Some(b),
             Msg::Wake => {
@@ -385,6 +418,40 @@ impl AppState {
                     }
                     Err(e) => LogExport::Failed(e),
                 }
+            }
+            Msg::WakeTick { addr, port, elapsed } => {
+                if let Some(w) = self.waking.as_mut().filter(|w| w.addr == addr && w.port == port) {
+                    w.elapsed_secs = elapsed;
+                }
+            }
+            Msg::WakeOnline { addr, port, connect } => {
+                if self.waking.as_ref().is_some_and(|w| w.addr == addr && w.port == port) {
+                    let name = self.waking.take().map(|w| w.name).unwrap_or_else(|| addr.clone());
+                    self.last_failed_target = None;
+                    self.refresh();
+                    if let Some(req) = connect {
+                        if self.running.is_none() {
+                            self.start_session(req, self.remember, cx);
+                        }
+                    } else {
+                        self.set_message(false, format!("「{name}」已唤醒上线，现在可以连接"));
+                    }
+                }
+            }
+            Msg::WakeTimeout { addr, port, name } => {
+                if self.waking.as_ref().is_some_and(|w| w.addr == addr && w.port == port) {
+                    self.waking = None;
+                    self.set_message(
+                        true,
+                        format!(
+                            "已向「{name}」发送 WOL 唤醒包，但 45 秒内未检测到上线。请确认被控端主板 BIOS 与网卡已开启 Wake-on-LAN（魔术包唤醒）。"
+                        ),
+                    );
+                }
+            }
+            Msg::WakeError(e) => {
+                self.waking = None;
+                self.set_message(true, e);
             }
         }
         cx.notify();
@@ -624,7 +691,110 @@ impl AppState {
             screen: None,
         };
         let remember = self.remember;
+        self.last_failed_target = None;
+        self.cancel_wake();
         self.start_session(req, remember, cx);
+    }
+
+    pub fn cancel_wake(&mut self) {
+        if let Some(w) = self.waking.take() {
+            w.cancel.store(true, Relaxed);
+        }
+    }
+
+    pub fn set_host_mac(&mut self, addr: &str, port: u16, mac: Option<String>) {
+        if self.cfg.update_host_mac(addr, port, mac) {
+            self.cfg.save();
+        }
+    }
+
+    pub fn build_connect_request(&self, target: &str, password: &str) -> Result<SessionRequest, &'static str> {
+        let (addr, port) = parse_target(target).ok_or("请输入被控端的 IP 地址，或在上方选择设备")?;
+        if password.is_empty() {
+            return Err("请输入密码（被控端的「本机」页或菜单栏 / 托盘图标里可以看到）");
+        }
+        let native = self.native_size(Some(&(addr.clone(), port)));
+        let host_os = self.found_for(&addr, port).map(|f| f.os);
+        Ok(SessionRequest {
+            addr,
+            port,
+            password: password.to_string(),
+            display_id: self.display_id,
+            native,
+            host_os,
+            settings: self.cfg.settings.clone(),
+            hevc_available: self.hevc.unwrap_or(true),
+            size_override: None,
+            bitrate_override: None,
+            screen: None,
+        })
+    }
+
+    /// Sends a WOL magic packet and polls for the host to come online (up to 45 s).
+    /// When `connect` is `Some`, automatically starts the session once reachable.
+    pub fn wake_host(&mut self, addr: &str, port: u16, connect: Option<SessionRequest>, cx: &mut Context<Self>) {
+        let Some(saved) = self.cfg.host(addr, port).cloned() else {
+            self.set_message(true, "未找到该设备的保存记录，请先填写 MAC 地址");
+            cx.notify();
+            return;
+        };
+        let Some(mac) = saved.mac.as_deref().and_then(uulan_core::wol::parse_mac) else {
+            self.set_message(true, "该设备还没有记录 MAC 地址，请先在列表中点击「MAC」填写");
+            cx.notify();
+            return;
+        };
+        let broadcast = saved.broadcast.as_deref().and_then(|s| s.trim().parse::<std::net::Ipv4Addr>().ok());
+        let name = if saved.name.is_empty() { saved.addr.clone() } else { saved.name.clone() };
+        self.cancel_wake();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.waking = Some(WakeTask {
+            addr: addr.to_string(),
+            port,
+            name: name.clone(),
+            elapsed_secs: 0,
+            cancel: cancel.clone(),
+        });
+        self.message = None;
+        let tx = self.tx.clone();
+        let addr_s = addr.to_string();
+        let spawned = std::thread::Builder::new().name("wol-wake".into()).spawn(move || {
+            if let Err(e) = uulan_core::wol::send_wol(mac, broadcast) {
+                let _ = tx.unbounded_send(Msg::WakeError(format!("发送 WOL 唤醒包失败：{e}")));
+                return;
+            }
+            use std::net::{TcpStream, ToSocketAddrs};
+            for step in 0..23u8 {
+                if cancel.load(Relaxed) {
+                    return;
+                }
+                let elapsed = step * 2;
+                let _ = tx.unbounded_send(Msg::WakeTick { addr: addr_s.clone(), port, elapsed });
+                let online = discovery::probe(&addr_s, port, Duration::from_millis(550)).is_some()
+                    || (addr_s.as_str(), port)
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut a| a.find(|s| s.is_ipv4()))
+                        .is_some_and(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(550)).is_ok());
+                if online {
+                    let _ = tx.unbounded_send(Msg::WakeOnline { addr: addr_s, port, connect });
+                    return;
+                }
+                for _ in 0..14 {
+                    if cancel.load(Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if !cancel.load(Relaxed) {
+                let _ = tx.unbounded_send(Msg::WakeTimeout { addr: addr_s, port, name });
+            }
+        });
+        if let Err(e) = spawned {
+            self.waking = None;
+            self.set_message(true, format!("无法启动唤醒线程：{e}"));
+        }
+        cx.notify();
     }
 
     fn start_session(&mut self, req: SessionRequest, remember: bool, cx: &mut Context<Self>) {
@@ -706,6 +876,7 @@ impl AppState {
         let Some(r) = self.running.take() else { return };
         self.cfg.settings = end.settings;
         if let Some(name) = end.host_name {
+            let mac = self.found_for(&r.addr, r.port).and_then(|f| f.mac).map(uulan_core::wol::format_mac);
             self.cfg.remember(SavedHost {
                 addr: r.addr.clone(),
                 port: r.port,
@@ -714,11 +885,14 @@ impl AppState {
                 display_id: end.display_id,
                 last_used: unix_now(),
                 os: end.host_os,
+                mac,
+                broadcast: None,
             });
             self.display_id = end.display_id;
             *self.scanner.saved.lock().unwrap() = self.cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
         }
         self.cfg.save();
+        self.last_failed_target = end.error.as_ref().map(|_| (r.addr.clone(), r.port));
         self.message = Some(match end.error {
             Some(e) => Message { error: true, text: e },
             None => Message { error: false, text: "会话已结束".into() },

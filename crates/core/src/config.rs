@@ -150,6 +150,181 @@ impl CodecPref {
 
 pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HotkeyMods {
+    CtrlAltShift,
+    CtrlAlt,
+    AltShift,
+    CtrlShift,
+}
+
+impl Default for HotkeyMods {
+    fn default() -> Self {
+        HotkeyMods::CtrlAltShift
+    }
+}
+
+impl HotkeyMods {
+    pub const ALL: [HotkeyMods; 4] = [
+        HotkeyMods::CtrlAltShift,
+        HotkeyMods::CtrlAlt,
+        HotkeyMods::AltShift,
+        HotkeyMods::CtrlShift,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            HotkeyMods::CtrlAltShift => "CtrlAltShift",
+            HotkeyMods::CtrlAlt => "CtrlAlt",
+            HotkeyMods::AltShift => "AltShift",
+            HotkeyMods::CtrlShift => "CtrlShift",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HotkeyMods::CtrlAltShift => "Ctrl+Alt+Shift",
+            HotkeyMods::CtrlAlt => "Ctrl+Alt",
+            HotkeyMods::AltShift => "Alt+Shift",
+            HotkeyMods::CtrlShift => "Ctrl+Shift",
+        }
+    }
+
+    pub fn win_prefix(self) -> &'static str {
+        match self {
+            HotkeyMods::CtrlAltShift => "Ctrl+Alt+Shift+",
+            HotkeyMods::CtrlAlt => "Ctrl+Alt+",
+            HotkeyMods::AltShift => "Alt+Shift+",
+            HotkeyMods::CtrlShift => "Ctrl+Shift+",
+        }
+    }
+
+    pub fn mac_prefix(self) -> &'static str {
+        match self {
+            HotkeyMods::CtrlAltShift => "⌃⌥⇧",
+            HotkeyMods::CtrlAlt => "⌃⌥",
+            HotkeyMods::AltShift => "⌥⇧",
+            HotkeyMods::CtrlShift => "⌃⇧",
+        }
+    }
+
+    pub fn caps(self) -> &'static [&'static str] {
+        match self {
+            HotkeyMods::CtrlAltShift => &["Ctrl", "Alt", "Shift"],
+            HotkeyMods::CtrlAlt => &["Ctrl", "Alt"],
+            HotkeyMods::AltShift => &["Alt", "Shift"],
+            HotkeyMods::CtrlShift => &["Ctrl", "Shift"],
+        }
+    }
+}
+
+/// Customizable viewer-local hotkeys (PC Set-1 scancodes; 0 = disabled).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub mods: HotkeyMods,
+    pub fullscreen: u16,
+    pub game_mode: u16,
+    pub menu: u16,
+    pub toolbar: u16,
+    pub stats: u16,
+    pub minimize: u16,
+    pub disconnect: u16,
+    pub all_displays: u16,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        HotkeyConfig {
+            mods: HotkeyMods::CtrlAltShift,
+            fullscreen: 0x21,   // F
+            game_mode: 0x22,    // G
+            menu: 0x18,         // O
+            toolbar: 0x14,      // T
+            stats: 0x1F,        // S
+            minimize: 0x32,     // M
+            disconnect: 0x10,   // Q
+            all_displays: 0x1E, // A
+        }
+    }
+}
+
+const KEY_SCANCODES: &[(u16, &str)] = &[
+    (0x1E, "A"), (0x30, "B"), (0x2E, "C"), (0x20, "D"), (0x12, "E"), (0x21, "F"), (0x22, "G"),
+    (0x23, "H"), (0x17, "I"), (0x24, "J"), (0x25, "K"), (0x26, "L"), (0x32, "M"), (0x31, "N"),
+    (0x18, "O"), (0x19, "P"), (0x10, "Q"), (0x13, "R"), (0x1F, "S"), (0x14, "T"), (0x16, "U"),
+    (0x2F, "V"), (0x11, "W"), (0x2D, "X"), (0x15, "Y"), (0x2C, "Z"),
+    (0x0B, "0"), (0x02, "1"), (0x03, "2"), (0x04, "3"), (0x05, "4"), (0x06, "5"), (0x07, "6"),
+    (0x08, "7"), (0x09, "8"), (0x0A, "9"),
+    (0x3B, "F1"), (0x3C, "F2"), (0x3D, "F3"), (0x3E, "F4"), (0x3F, "F5"), (0x40, "F6"),
+    (0x41, "F7"), (0x42, "F8"), (0x43, "F9"), (0x44, "F10"), (0x57, "F11"), (0x58, "F12"),
+];
+
+impl HotkeyConfig {
+    pub fn letter_scancodes() -> &'static [(u16, &'static str)] {
+        KEY_SCANCODES
+    }
+
+    pub fn scancode_label(sc: u16) -> String {
+        if sc == 0 {
+            return "未设置".into();
+        }
+        if let Some((_, name)) = KEY_SCANCODES.iter().find(|(s, _)| *s == sc) {
+            (*name).into()
+        } else {
+            format!("0x{sc:02X}")
+        }
+    }
+
+    pub fn key_from_name(key: &str) -> Option<u16> {
+        let up = key.trim().to_ascii_uppercase();
+        KEY_SCANCODES.iter().find(|(_, n)| *n == up).map(|(sc, _)| *sc)
+    }
+
+    pub fn slots(&self) -> [(&'static str, &'static str, u16); 8] {
+        [
+            ("fullscreen", "全屏 / 退出全屏", self.fullscreen),
+            ("game_mode", "游戏模式（锁定鼠标）", self.game_mode),
+            ("menu", "打开会话菜单", self.menu),
+            ("toolbar", "全屏悬浮按钮", self.toolbar),
+            ("stats", "显示 / 隐藏统计", self.stats),
+            ("minimize", "最小化会话窗口", self.minimize),
+            ("disconnect", "断开连接", self.disconnect),
+            ("all_displays", "单窗并排总览全部屏幕", self.all_displays),
+        ]
+    }
+
+    pub fn set_slot(&mut self, slot: &str, sc: u16) -> bool {
+        match slot {
+            "fullscreen" => self.fullscreen = sc,
+            "game_mode" => self.game_mode = sc,
+            "menu" => self.menu = sc,
+            "toolbar" => self.toolbar = sc,
+            "stats" => self.stats = sc,
+            "minimize" => self.minimize = sc,
+            "disconnect" => self.disconnect = sc,
+            "all_displays" => self.all_displays = sc,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn find_conflict(&self, slot: &str, sc: u16) -> Option<&'static str> {
+        if sc == 0 {
+            return None;
+        }
+        self.slots().into_iter().find(|(k, _, cur)| *k != slot && *cur == sc).map(|(_, label, _)| label)
+    }
+
+    pub fn format_shortcut(&self, viewer_windows: bool, sc: u16) -> Option<String> {
+        if sc == 0 {
+            return None;
+        }
+        let prefix = if viewer_windows { self.mods.win_prefix() } else { self.mods.mac_prefix() };
+        Some(format!("{prefix}{}", Self::scancode_label(sc)))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -170,6 +345,7 @@ pub struct Settings {
     pub swap_ctrl_cmd: bool,
     pub fullscreen: bool,
     pub vsync: bool,
+    pub sharpen: bool,
     pub show_stats: bool,
     /// Fullscreen: the edge tab / toolbar on the top edge.
     pub show_toolbar: bool,
@@ -177,6 +353,7 @@ pub struct Settings {
     pub edge_pos: f32,
     /// Windows: where the session window was when it closed, per host, newest first.
     pub window_places: Vec<crate::placement::WindowPlace>,
+    pub hotkeys: HotkeyConfig,
 }
 
 impl Default for Settings {
@@ -195,10 +372,12 @@ impl Default for Settings {
             swap_ctrl_cmd: true,
             fullscreen: false,
             vsync: false,
+            sharpen: false,
             show_stats: true,
             show_toolbar: true,
             edge_pos: 0.5,
             window_places: Vec::new(),
+            hotkeys: HotkeyConfig::default(),
         }
     }
 }
@@ -273,6 +452,14 @@ pub struct SavedHost {
     pub last_used: u64,
     /// OS_MAC / OS_WINDOWS as last reported by the host; None if never seen.
     pub os: Option<u8>,
+    /// Physical MAC address (`AA:BB:CC:DD:EE:FF`) for Wake-on-LAN.
+    pub mac: Option<String>,
+    /// Optional directed broadcast IPv4 for Wake-on-LAN.
+    pub broadcast: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// This computer as a host ("允许被控").
@@ -282,11 +469,14 @@ pub struct HostConfig {
     pub enabled: bool,
     pub password: String,
     pub port: u16,
+    /// Show top floating status bar on this PC when controlled (allows freezing input / disconnect).
+    #[serde(default = "default_true")]
+    pub show_hud: bool,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT }
+        HostConfig { enabled: false, password: String::new(), port: crate::proto::DEFAULT_PORT, show_hud: true }
     }
 }
 
@@ -538,10 +728,28 @@ impl Config {
         self.hosts.iter().find(|h| h.addr == addr && h.port == port)
     }
 
-    pub fn remember(&mut self, h: SavedHost) {
+    pub fn remember(&mut self, mut h: SavedHost) {
+        if let Some(prev) = self.hosts.iter().find(|x| x.addr == h.addr && x.port == h.port) {
+            if h.mac.is_none() {
+                h.mac = prev.mac.clone();
+            }
+            if h.broadcast.is_none() {
+                h.broadcast = prev.broadcast.clone();
+            }
+        }
         self.hosts.retain(|x| !(x.addr == h.addr && x.port == h.port));
         self.hosts.insert(0, h);
         self.hosts.truncate(20);
+    }
+
+    pub fn update_host_mac(&mut self, addr: &str, port: u16, mac: Option<String>) -> bool {
+        if let Some(h) = self.hosts.iter_mut().find(|x| x.addr == addr && x.port == port) {
+            if h.mac != mac {
+                h.mac = mac;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -617,6 +825,43 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":60}}"#).unwrap();
         assert_eq!(cfg.settings.fps, 60);
         assert!(!cfg.settings.chroma_444);
+        assert!(!cfg.settings.sharpen);
+        assert!(cfg.host.show_hud);
+    }
+
+    #[test]
+    fn saved_host_mac_backward_compat_and_preserve() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"hosts":[{"addr":"192.168.1.50","port":47800,"name":"PC","password":"123","display_id":0,"last_used":1}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.hosts[0].mac, None);
+        assert!(cfg.update_host_mac("192.168.1.50", 47800, Some("AA:BB:CC:DD:EE:FF".into())));
+        cfg.remember(SavedHost {
+            addr: "192.168.1.50".into(),
+            port: 47800,
+            name: "PC".into(),
+            password: "123".into(),
+            display_id: 0,
+            last_used: 2,
+            os: Some(crate::proto::OS_WINDOWS),
+            mac: None,
+            broadcast: None,
+        });
+        assert_eq!(cfg.hosts[0].mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+    }
+
+    #[test]
+    fn hotkey_config_defaults_compat_and_conflicts() {
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":90}}"#).unwrap();
+        assert_eq!(cfg.settings.hotkeys, HotkeyConfig::default());
+        assert_eq!(HotkeyConfig::scancode_label(cfg.settings.hotkeys.fullscreen), "F");
+        assert_eq!(HotkeyConfig::key_from_name("f"), Some(0x21));
+        assert_eq!(HotkeyConfig::key_from_name("F12"), Some(0x58));
+        assert_eq!(cfg.settings.hotkeys.find_conflict("game_mode", 0x21), Some("全屏 / 退出全屏"));
+        assert_eq!(cfg.settings.hotkeys.find_conflict("fullscreen", 0x21), None);
+        assert_eq!(cfg.settings.hotkeys.find_conflict("game_mode", 0), None);
+        assert_eq!(cfg.settings.hotkeys.format_shortcut(true, 0x21).as_deref(), Some("Ctrl+Alt+Shift+F"));
     }
 
     #[test]

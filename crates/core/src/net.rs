@@ -139,6 +139,12 @@ pub enum Event {
     Chroma(bool),
     /// Something the user should know; the session goes on.
     Notice(String),
+    /// Rich text clipboard content (CLIP_HTML / CLIP_RTF).
+    ClipboardRich { format: u8, plain: String, rich: Vec<u8> },
+    /// Result of a remote power action (T_POWER_ACTION).
+    PowerResult { ok: bool, message: String },
+    /// Host paused or resumed remote input via its floating HUD / local hotkey (T_INPUT_FROZEN).
+    InputFrozen(bool),
     Disconnected(String),
 }
 
@@ -240,6 +246,9 @@ impl Drop for Closer {
 const MAX_TELEM_SAMPLES: usize = 512;
 const KEYFRAME_COOLDOWN_US: u64 = 200_000;
 const NACK_TRIES: u8 = u8::MAX;
+const UDP_SILENCE_REPROBE_US: u64 = 1_500_000;
+const UDP_REPROBE_INTERVAL_US: u64 = 500_000;
+const UDP_SILENCE_TIMEOUT_US: u64 = 6_000_000;
 
 /// Full-size video packets missing this long, while this many heartbeats arrived: the network
 /// drops them for their size, so ask for small ones.
@@ -303,6 +312,7 @@ pub struct Stats {
     pub dropped: AtomicU64,
     pub keyframe_requests: AtomicU64,
     pub rendered: AtomicU64,
+    pub fec_recovered: AtomicU64,
     pub lat_sum: AtomicU64,
     pub lat_n: AtomicU64,
     pub lat_max: AtomicU64,
@@ -546,6 +556,15 @@ fn crumb(msg: &str) {
     crate::crumb(msg);
 }
 
+pub fn enable_tcp_keepalive(stream: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(2));
+    let sock = socket2::SockRef::from(stream);
+    let _ = sock.set_keepalive(true);
+    let _ = sock.set_tcp_keepalive(&ka);
+}
+
 pub fn write_msg(s: &mut TcpStream, ty: u8, payload: &[u8]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(payload.len() + 5);
     buf.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
@@ -654,6 +673,20 @@ impl InputSender {
         if w.0.len() < (1 << 20) - 16 {
             self.tcp_send(T_CLIPBOARD, &w.0);
         }
+    }
+
+    /// Rich text (HTML / RTF) for the remote clipboard, falling back to plain text if too large.
+    pub fn clipboard_rich(&self, format: u8, plain: &str, rich: &[u8]) {
+        if let Some(payload) = encode_rich_clipboard(format, plain, rich) {
+            self.tcp_send(T_CLIPBOARD, &payload);
+        } else {
+            self.clipboard(plain);
+        }
+    }
+
+    /// Ask the host to execute a power action (`POWER_LOCK` .. `POWER_SHUTDOWN`).
+    pub fn send_power_action(&self, action: u8) {
+        self.tcp_send(T_POWER_ACTION, &[action]);
     }
 
     /// Announce copied files on the viewer's clipboard to the host (T_CLIPBOARD format 1).
@@ -949,21 +982,17 @@ fn hello(p: &Params) -> Vec<u8> {
         .u32(p.display_id)
         .u16(pw.len() as u16)
         .bytes(pw);
-    let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
-    let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
-    if viewport.is_some() || screen.is_some() || p.regions {
-        let (vw, vh) = viewport.unwrap_or((0, 0));
-        w.u16(vw).u16(vh);
-    }
-    if screen.is_some() || p.regions {
-        let (sw, sh, scale) = screen.unwrap_or((0, 0, 0));
-        w.u16(sw).u16(sh).u16(scale);
-    }
-    // The stream trailer: the HelloAck then ends with what was granted.
-    if p.regions {
+    let (vw, vh) = p.viewport.filter(|v| v.0 > 0 && v.1 > 0).unwrap_or((0, 0));
+    let (sw, sh, scale) = p.screen.filter(|s| s.0 > 0 && s.1 > 0).unwrap_or((0, 0, 0));
+    let stream_flags = if p.regions {
         use crate::regions::{CAP_444, CAP_DUAL_ATLAS, CAP_REGIONS, CAP_TIERS};
-        w.u32(CAP_REGIONS | CAP_TIERS | CAP_DUAL_ATLAS | if p.chroma_444 { CAP_444 } else { 0 });
-    }
+        CAP_REGIONS | CAP_TIERS | CAP_DUAL_ATLAS | if p.chroma_444 { CAP_444 } else { 0 }
+    } else {
+        0
+    };
+    // Fixed positional trailers so older v1.0.0 hosts read viewport/screen/stream normally and
+    // ignore the trailing ext_flags u32.
+    w.u16(vw).u16(vh).u16(sw).u16(sh).u16(scale).u32(stream_flags).u32(EXT_CAPS_VIEWER);
     w.0
 }
 
@@ -977,6 +1006,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
     tcp.set_nodelay(true)?;
+    enable_tcp_keepalive(&tcp);
 
     write_msg(&mut tcp, T_HELLO, &hello(p))?;
 
@@ -1061,6 +1091,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
     {
         let mut w = tcp.try_clone()?;
+        let _ = w.set_write_timeout(Some(Duration::from_secs(5)));
         std::thread::Builder::new().name("tcp-tx".into()).spawn(move || {
             while let Ok(msg) = tcp_rx.recv() {
                 let t0 = Instant::now();
@@ -1101,6 +1132,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         let _ = ev_tx.send(ev);
     }
 
+    let tcp_shutdown = tcp.try_clone()?;
     let notices = ev_tx.clone();
     {
         let mut tcp = tcp;
@@ -1153,6 +1185,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
 
     let (mut rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop, notices);
     rx.regions = info.regions;
+    rx.tcp_shutdown = Some(tcp_shutdown);
     if std::env::var_os("UULAN_SMALL_PACKETS").is_some() || SMALL_PACKET_HOSTS.lock().unwrap().contains(&addr.ip()) {
         rx.ask_small_packets(now_us());
     }
@@ -1235,6 +1268,10 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             f @ (CLIP_FILES | CLIP_IMAGE) => {
                 crate::files::ClipFiles::decode_msg(&[&[f][..], r.rest()].concat()).map(Event::ClipboardFiles)
             }
+            f @ (CLIP_HTML | CLIP_RTF) => {
+                let (plain, rich) = decode_rich_clipboard(r.rest())?;
+                Some(Event::ClipboardRich { format: f, plain, rich })
+            }
             _ => None,
         },
         T_PRIVACY => Some(Event::Privacy(r.u8()?)),
@@ -1249,8 +1286,22 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             (!text.is_empty()).then_some(Event::HostError { retry, text })
         }
         T_CHROMA => Some(Event::Chroma(r.u8()? != 0)),
+        T_POWER_ACTION => {
+            let ok = r.u8()? == 0;
+            let message = String::from_utf8_lossy(r.rest()).trim().to_string();
+            Some(Event::PowerResult { ok, message })
+        }
+        T_INPUT_FROZEN => Some(Event::InputFrozen(r.u8()? != 0)),
         _ => None,
     }
+}
+
+/// One XOR FEC parity group covering fragments `[start .. start + size)`.
+struct FecGroup {
+    start: u16,
+    size: u8,
+    xor_len: u16,
+    payload: Vec<u8>,
 }
 
 /// One frame being reassembled. `count == 0` means "known missing, no packet seen yet".
@@ -1281,6 +1332,7 @@ struct Asm {
     nacked_at: Vec<u64>,
     /// NACKs sent per fragment: the retry interval doubles each time, at most NACK_TRIES.
     nack_tries: Vec<u8>,
+    fec_groups: Vec<FecGroup>,
 }
 
 impl Asm {
@@ -1306,6 +1358,7 @@ impl Asm {
             last_rx_alive: 0,
             nacked_at: Vec::new(),
             nack_tries: Vec::new(),
+            fec_groups: Vec::new(),
         }
     }
     fn init(&mut self, count: u16, unit: usize, stats: &Stats) {
@@ -1340,6 +1393,84 @@ impl Asm {
         }
         stats.add_pkts_missing_orig(newly, self.big());
     }
+    fn try_recover_fec(&mut self, stats: &Stats) {
+        if self.count == 0 || self.fec_groups.is_empty() {
+            return;
+        }
+        let count = self.count as usize;
+        loop {
+            let mut progressed = false;
+            let mut i = 0usize;
+            while i < self.fec_groups.len() {
+                let s = self.fec_groups[i].start as usize;
+                let e = s + self.fec_groups[i].size as usize;
+                if e > count {
+                    self.fec_groups.swap_remove(i);
+                    continue;
+                }
+                let mut missing = 0usize;
+                let mut miss_idx = 0usize;
+                for idx in s..e {
+                    if !self.have[idx] {
+                        missing += 1;
+                        miss_idx = idx;
+                        if missing > 1 {
+                            break;
+                        }
+                    }
+                }
+                if missing == 0 {
+                    self.fec_groups.swap_remove(i);
+                    continue;
+                }
+                if missing > 1 {
+                    i += 1;
+                    continue;
+                }
+                let g = self.fec_groups.swap_remove(i);
+                let mut rec_len = g.xor_len;
+                for idx in s..e {
+                    if idx != miss_idx {
+                        let flen = if idx == count - 1 { self.last_len } else { self.unit };
+                        rec_len ^= flen as u16;
+                    }
+                }
+                let rlen = rec_len as usize;
+                let ok_len = if miss_idx == count - 1 {
+                    rlen > 0 && rlen <= self.unit && rlen <= g.payload.len()
+                } else {
+                    rlen == self.unit && rlen <= g.payload.len()
+                };
+                if !ok_len {
+                    continue;
+                }
+                let dst_off = miss_idx * self.unit;
+                let mut recovered = g.payload[..rlen].to_vec();
+                for idx in s..e {
+                    if idx != miss_idx {
+                        let flen = if idx == count - 1 { self.last_len } else { self.unit };
+                        let n = flen.min(rlen);
+                        let src_off = idx * self.unit;
+                        for (d, &b) in recovered[..n].iter_mut().zip(&self.data[src_off..src_off + n]) {
+                            *d ^= b;
+                        }
+                    }
+                }
+                self.data[dst_off..dst_off + rlen].copy_from_slice(&recovered);
+                self.have[miss_idx] = true;
+                self.got += 1;
+                self.hi = self.hi.max(miss_idx as u16 + 1);
+                if miss_idx == count - 1 {
+                    self.last_len = rlen;
+                }
+                stats.fec_recovered.fetch_add(1, Relaxed);
+                progressed = true;
+            }
+            if !progressed || self.complete() || self.fec_groups.is_empty() {
+                break;
+            }
+        }
+    }
 }
 
 struct UdpRx {
@@ -1363,7 +1494,9 @@ struct UdpRx {
     first_video_us: u64,
     first_activity_us: u64,
     hello_sent: bool,
+    hello_sent_us: u64,
     last_hello: u64,
+    last_reprobe_us: u64,
     last_ping: u64,
     last_telemetry: u64,
     last_tick: u64,
@@ -1389,6 +1522,7 @@ struct UdpRx {
     audio: Arc<AudioQueue>,
     stop: Arc<AtomicBool>,
     notices: Sender<Event>,
+    tcp_shutdown: Option<TcpStream>,
     /// A full-size fragment is missing since then and none has arrived after it (0 = none is), and
     /// the heartbeats received meanwhile.
     big_lost_us: u64,
@@ -1436,7 +1570,9 @@ impl UdpRx {
             first_video_us: 0,
             first_activity_us: 0,
             hello_sent: false,
+            hello_sent_us: 0,
             last_hello: 0,
+            last_reprobe_us: 0,
             last_ping: 0,
             last_telemetry: 0,
             last_tick: 0,
@@ -1454,6 +1590,7 @@ impl UdpRx {
             audio,
             stop,
             notices,
+            tcp_shutdown: None,
             big_lost_us: 0,
             big_lost_heartbeats: 0,
             small_asked_us: 0,
@@ -1678,6 +1815,18 @@ impl UdpRx {
                 let payload = r.rest();
                 self.on_video(fid, idx, count, flags, cap, payload);
             }
+            U_VIDEO_FEC => {
+                if self.simulated_loss() || p.len() + 28 > self.mtu {
+                    return;
+                }
+                let (Some(fid), Some(count), Some(group_start), Some(group_size), Some(_res), Some(xor_len), Some(cap)) =
+                    (r.u32(), r.u16(), r.u16(), r.u8(), r.u8(), r.u16(), r.u64())
+                else {
+                    return;
+                };
+                let payload = r.rest();
+                self.on_video_fec(fid, count, group_start, group_size, xor_len, flags, cap, payload);
+            }
             U_PONG => {
                 let (Some(c1), Some(h2)) = (r.u64(), r.u64()) else { return };
                 let h3 = r.u64();
@@ -1787,11 +1936,81 @@ impl UdpRx {
             a.last_len = payload.len();
         }
         self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
+        if !a.complete() && !a.fec_groups.is_empty() {
+            a.try_recover_fec(&self.stats);
+        }
         let complete = a.complete();
         if let Some(d) = repair {
             self.note_repair(d);
         }
         if complete {
+            self.try_deliver(now);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_video_fec(
+        &mut self,
+        fid: u32,
+        count: u16,
+        group_start: u16,
+        group_size: u8,
+        xor_len: u16,
+        flags: u8,
+        cap: u64,
+        payload: &[u8],
+    ) {
+        let key = flags & VIDEO_F_KEY != 0;
+        let small = flags & VIDEO_F_SMALL != 0;
+        let region = flags & VIDEO_F_REGION != 0;
+        if region && !self.regions {
+            return;
+        }
+        let unit = if small { SMALL_PAYLOAD } else { MAX_PAYLOAD };
+        if count < 2
+            || group_size < 2
+            || group_size > 16
+            || (group_start as usize) + (group_size as usize) > count as usize
+            || payload.is_empty()
+            || payload.len() > unit
+        {
+            return;
+        }
+        if let Some(n) = self.next {
+            if fid < n {
+                return;
+            }
+        }
+        let now = now_us();
+        if self.first_video_us == 0 {
+            self.first_video_us = now;
+        }
+        if self.first_activity_us == 0 {
+            self.first_activity_us = now;
+        }
+        self.max_seen = self.max_seen.max(fid);
+        let alive = self.alive_now(now);
+        let a = self.frames.entry(fid).or_insert_with(|| Asm::placeholder(now, alive));
+        if a.count == 0 {
+            a.init(count, unit, &self.stats);
+        }
+        if a.count != count || a.unit != unit || a.complete() || (a.got > 0 && (a.key != key || a.region != region)) {
+            return;
+        }
+        a.key = key;
+        a.region = region;
+        a.cap = cap;
+        a.last_rx_alive = alive;
+        if a.fec_groups.len() < 256 && !a.fec_groups.iter().any(|g| g.start == group_start) {
+            a.fec_groups.push(FecGroup {
+                start: group_start,
+                size: group_size,
+                xor_len,
+                payload: payload.to_vec(),
+            });
+            a.try_recover_fec(&self.stats);
+        }
+        if a.complete() {
             self.try_deliver(now);
         }
     }
@@ -1889,6 +2108,7 @@ impl UdpRx {
                 return;
             }
             self.hello_sent = true;
+            self.hello_sent_us = now.max(1);
             self.last_telemetry = now;
             self.send_hello(now);
         } else {
@@ -1901,6 +2121,30 @@ impl UdpRx {
             let interval_ms = (now.saturating_sub(self.last_telemetry) / 1000).min(u16::MAX as u64) as u16;
             self.last_telemetry = now;
             self.send_telemetry(interval_ms);
+        }
+        if self.hello_sent_us != 0 {
+            let ref_us = self.last_rx_us.max(self.hello_sent_us);
+            let silent_us = now.saturating_sub(ref_us);
+            if silent_us >= UDP_SILENCE_TIMEOUT_US {
+                crumb(&format!(
+                    "udp-rx: no UDP packets from host for {} ms; disconnecting",
+                    silent_us / 1000
+                ));
+                if !self.stop.swap(true, Relaxed) {
+                    let _ = self.notices.send(Event::Disconnected("网络传输中断（超过 6 秒未收到画面与心跳）".into()));
+                }
+                if let Some(t) = &self.tcp_shutdown {
+                    let _ = t.shutdown(std::net::Shutdown::Both);
+                }
+                return;
+            }
+            if silent_us >= UDP_SILENCE_REPROBE_US && now.saturating_sub(self.last_reprobe_us) >= UDP_REPROBE_INTERVAL_US {
+                self.last_reprobe_us = now;
+                crumb(&format!("udp-rx: silent {} ms, reprobing UDP", silent_us / 1000));
+                self.send_hello(now);
+                self.send_ping(now);
+                self.input.request_keyframe_throttled();
+            }
         }
 
         match self.next {
@@ -1943,7 +2187,7 @@ impl UdpRx {
         let mut nacks: Vec<(u32, Vec<u16>)> = Vec::new();
         let mut big_lost = false;
         for (id, a) in self.frames.iter_mut() {
-            if a.complete() {
+            if a.complete() || (self.waiting_key && !a.key && a.count > 0) {
                 continue;
             }
             // The host said it has sent all of this frame / a newer frame has started.
@@ -2391,26 +2635,69 @@ mod tests {
     #[test]
     fn hello_trailers() {
         let mut p = test_params();
-        let base = hello(&p).len();
+        let base = 2 + 2 + 2 + 2 + 4 + 1 + 1 + 4 + 2 + p.password.len();
         let tail = |p: &Params| {
             let h = hello(p);
             h[base..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>()
         };
-        assert!(tail(&p).is_empty(), "nothing after the password without a window or screen");
+        let ext_lo = (EXT_CAPS_VIEWER & 0xFFFF) as u16;
+        let ext_hi = (EXT_CAPS_VIEWER >> 16) as u16;
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 0, 0, ext_lo, ext_hi]);
         p.viewport = Some((1280, 720));
-        assert_eq!(tail(&p), [1280, 720]);
-        // The screen comes after the viewport; without a window, a 0×0 viewport keeps its place.
+        assert_eq!(tail(&p), [1280, 720, 0, 0, 0, 0, 0, ext_lo, ext_hi]);
         p.screen = Some((3840, 2160, 150));
-        assert_eq!(tail(&p), [1280, 720, 3840, 2160, 150]);
+        assert_eq!(tail(&p), [1280, 720, 3840, 2160, 150, 0, 0, ext_lo, ext_hi]);
         p.viewport = None;
-        assert_eq!(tail(&p), [0, 0, 3840, 2160, 150]);
+        assert_eq!(tail(&p), [0, 0, 3840, 2160, 150, 0, 0, ext_lo, ext_hi]);
         p.screen = Some((0, 0, 100));
-        assert!(tail(&p).is_empty());
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 0, 0, ext_lo, ext_hi]);
         p.screen = None;
         p.regions = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32, 0, ext_lo, ext_hi]);
         p.chroma_444 = true;
-        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0]);
+        assert_eq!(tail(&p), [0, 0, 0, 0, 0, 8 | 16 | 32 | 512, 0, ext_lo, ext_hi]);
+    }
+
+    #[test]
+    fn ext_caps_and_new_events_round_trip() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (ty, body) = read_msg(&mut s).unwrap();
+            assert_eq!(ty, T_HELLO);
+            let mut r = Reader::new(&body);
+            let _ = (r.u16(), r.u16(), r.u16(), r.u16(), r.u32(), r.u8(), r.u8(), r.u32());
+            let pw_len = r.u16().unwrap() as usize;
+            let _ = r.bytes(pw_len);
+            let _ = (r.u16(), r.u16(), r.u16(), r.u16(), r.u16());
+            assert_eq!(r.u32(), Some(0)); // stream flags slot
+            assert_eq!(r.u32(), Some(EXT_CAPS_VIEWER));
+            let mut ack = hello_ack_payload();
+            ack.extend_from_slice(&(CAP_POWER_CTL | CAP_CLIP_RICH).to_le_bytes());
+            write_msg(&mut s, T_HELLO_ACK, &ack).unwrap();
+            let _ = read_msg(&mut s);
+        });
+        let client = connect("127.0.0.1", port, &test_params()).expect("extended connect");
+        assert_eq!(client.info.caps, CAP_POWER_CTL | CAP_CLIP_RICH);
+        drop(client);
+        srv.join().unwrap();
+
+        assert!(matches!(
+            parse_event(T_POWER_ACTION, b"\x00ok"),
+            Some(Event::PowerResult { ok: true, ref message }) if message == "ok"
+        ));
+        assert!(matches!(parse_event(T_INPUT_FROZEN, &[1]), Some(Event::InputFrozen(true))));
+        assert!(matches!(parse_event(T_INPUT_FROZEN, &[0]), Some(Event::InputFrozen(false))));
+        let rich = encode_rich_clipboard(CLIP_HTML, "hello", b"<b>hello</b>").unwrap();
+        match parse_event(T_CLIPBOARD, &rich) {
+            Some(Event::ClipboardRich { format, plain, rich }) => {
+                assert_eq!(format, CLIP_HTML);
+                assert_eq!(plain, "hello");
+                assert_eq!(rich, b"<b>hello</b>");
+            }
+            _ => panic!("expected ClipboardRich"),
+        }
     }
 
     fn hello_ack_payload() -> Vec<u8> {
@@ -2492,5 +2779,164 @@ mod tests {
         let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
         assert_eq!(err.to_string(), HELLO_ACK_CLOSED);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn fec_recovers_missing_middle_and_last_fragments_without_nack() {
+        let (mut rx, _host, frames) = receiver();
+        let unit = MAX_PAYLOAD;
+        let total = unit * 4 + 321;
+        let orig: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let frags: Vec<&[u8]> = orig.chunks(unit).collect();
+        assert_eq!(frags.len(), 5);
+
+        let build_fec = |start: usize, size: usize, flags: u8| -> Vec<u8> {
+            let mut max_len = 0usize;
+            let mut xor_len = 0u16;
+            for f in &frags[start..start + size] {
+                xor_len ^= f.len() as u16;
+                max_len = max_len.max(f.len());
+            }
+            let mut body = vec![0u8; max_len];
+            for f in &frags[start..start + size] {
+                for (d, &b) in body[..f.len()].iter_mut().zip(*f) {
+                    *d ^= b;
+                }
+            }
+            let mut w = Writer::with_capacity(28 + max_len);
+            w.udp_header(U_VIDEO_FEC, flags, TOKEN)
+                .u32(1)
+                .u16(5)
+                .u16(start as u16)
+                .u8(size as u8)
+                .u8(0)
+                .u16(xor_len)
+                .u64(1000)
+                .bytes(&body);
+            w.0
+        };
+
+        for idx in [0usize, 2, 3] {
+            let mut w = Writer::with_capacity(24 + frags[idx].len());
+            w.udp_header(U_VIDEO, VIDEO_F_KEY, TOKEN)
+                .u32(1)
+                .u16(idx as u16)
+                .u16(5)
+                .u64(1000)
+                .bytes(frags[idx]);
+            rx.handle(&w.0);
+        }
+        assert!(frames.try_recv().is_err());
+
+        rx.handle(&build_fec(0, 3, VIDEO_F_KEY));
+        rx.handle(&build_fec(3, 2, VIDEO_F_KEY));
+        let got = frames.try_recv().expect("frame should be recovered and delivered");
+        assert_eq!(got.data, orig);
+        assert!(!got.region);
+        assert_eq!(rx.stats.fec_recovered.load(Relaxed), 2);
+        assert_eq!(rx.stats.nacks.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn fec_preserves_region_flag() {
+        let (mut rx, _host, frames) = receiver();
+        rx.regions = true;
+        rx.next = Some(1);
+        let unit = MAX_PAYLOAD;
+        let orig: Vec<u8> = (0..unit * 2 + 100).map(|i| (i & 0xFF) as u8).collect();
+        let frags: Vec<&[u8]> = orig.chunks(unit).collect();
+        let mut max_len = 0usize;
+        let mut xor_len = 0u16;
+        for f in &frags {
+            xor_len ^= f.len() as u16;
+            max_len = max_len.max(f.len());
+        }
+        let mut body = vec![0u8; max_len];
+        for f in &frags {
+            for (d, &b) in body[..f.len()].iter_mut().zip(*f) {
+                *d ^= b;
+            }
+        }
+        for idx in [0usize, 2] {
+            let mut w = Writer::with_capacity(24 + frags[idx].len());
+            w.udp_header(U_VIDEO, VIDEO_F_REGION, TOKEN)
+                .u32(1)
+                .u16(idx as u16)
+                .u16(3)
+                .u64(2000)
+                .bytes(frags[idx]);
+            rx.handle(&w.0);
+        }
+        let mut fec = Writer::with_capacity(28 + max_len);
+        fec.udp_header(U_VIDEO_FEC, VIDEO_F_REGION, TOKEN)
+            .u32(1)
+            .u16(3)
+            .u16(0)
+            .u8(3)
+            .u8(0)
+            .u16(xor_len)
+            .u64(2000)
+            .bytes(&body);
+        rx.handle(&fec.0);
+        let got = frames.try_recv().expect("region frame should recover");
+        assert!(got.region);
+        assert_eq!(got.data, orig);
+    }
+
+    #[test]
+    fn udp_silence_reprobes_then_disconnects() {
+        let (mut rx, host, _frames, control, events) = receiver_with_control();
+        let t0 = now_us();
+        rx.tick(t0);
+        assert!(rx.hello_sent && rx.hello_sent_us != 0);
+
+        let mut buf = [0u8; 256];
+        while host.recv(&mut buf).is_ok() {}
+        while control.try_recv().is_ok() {}
+
+        let t_reprobe = rx.hello_sent_us + UDP_SILENCE_REPROBE_US;
+        rx.tick(t_reprobe);
+        let mut saw_hello = false;
+        let mut saw_ping = false;
+        while let Ok(n) = host.recv(&mut buf) {
+            let mut r = Reader::new(&buf[..n]);
+            if let (Some(_), Some(ty)) = (r.u16(), r.u8()) {
+                saw_hello |= ty == U_HELLO;
+                saw_ping |= ty == U_PING;
+            }
+        }
+        assert!(saw_hello && saw_ping, "expected U_HELLO and U_PING reprobe");
+        assert!(control.try_iter().any(|m| m[4..] == [T_REQUEST_KEYFRAME]));
+        assert!(!rx.stop.load(Relaxed));
+        assert!(events.try_recv().is_err());
+
+        let mut pong = Writer::with_capacity(24);
+        pong.udp_header(U_PONG, 0, TOKEN).u64(t_reprobe).u64(t_reprobe + 100);
+        rx.handle(&pong.0);
+        let after_pong = rx.last_rx_us + UDP_SILENCE_REPROBE_US - 10_000;
+        rx.tick(after_pong);
+        assert!(!rx.stop.load(Relaxed));
+        assert!(events.try_recv().is_err());
+
+        rx.tick(rx.last_rx_us + UDP_SILENCE_TIMEOUT_US);
+        assert!(rx.stop.load(Relaxed));
+        assert!(matches!(events.try_recv(), Ok(Event::Disconnected(_))));
+    }
+
+    #[test]
+    fn waiting_key_skips_nacking_obsolete_p_frames() {
+        let (mut rx, host, _frames) = streaming();
+        rx.waiting_key = true;
+        recv(&mut rx, &video(2, 0, 3, false));
+        recv(&mut rx, &video(2, 2, 3, false));
+        recv(&mut rx, &heartbeat(2));
+        rx.tick(now_us());
+        assert_eq!(nacks(&host), vec![], "obsolete P-frame must not be NACKed while waiting_key");
+
+        recv(&mut rx, &video(3, 0, 3, true));
+        recv(&mut rx, &video(3, 2, 3, true));
+        recv(&mut rx, &heartbeat(3));
+        rx.tick(now_us());
+        assert_eq!(nacks(&host), vec![(3, vec![1])]);
     }
 }

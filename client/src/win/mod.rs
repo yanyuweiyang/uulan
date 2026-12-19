@@ -566,6 +566,49 @@ impl Drop for MfGuard {
     }
 }
 
+pub(crate) struct MmcssGuard {
+    handle: HANDLE,
+    revert: Option<unsafe extern "system" fn(HANDLE) -> windows::Win32::Foundation::BOOL>,
+}
+
+impl MmcssGuard {
+    /// Registers the current thread with Windows MMCSS (`"Games"`) via `avrt.dll` for
+    /// deterministic low-jitter media scheduling; degrades silently if `avrt.dll` is missing.
+    pub(crate) fn enter() -> Self {
+        type SetFn = unsafe extern "system" fn(PCWSTR, *mut u32) -> HANDLE;
+        type RevertFn = unsafe extern "system" fn(HANDLE) -> windows::Win32::Foundation::BOOL;
+        static AVRT: OnceLock<Option<(SetFn, RevertFn)>> = OnceLock::new();
+        let fns = AVRT.get_or_init(|| unsafe {
+            use windows::core::s;
+            use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+            let lib = LoadLibraryExW(windows::core::w!("avrt.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let set_p = GetProcAddress(lib, s!("AvSetMmThreadCharacteristicsW"))?;
+            let rev_p = GetProcAddress(lib, s!("AvRevertMmThreadCharacteristics"))?;
+            Some((std::mem::transmute::<_, SetFn>(set_p), std::mem::transmute::<_, RevertFn>(rev_p)))
+        });
+        if let Some((set_fn, rev_fn)) = *fns {
+            let mut task_idx = 0u32;
+            let handle = unsafe { set_fn(windows::core::w!("Games"), &mut task_idx) };
+            if !handle.is_invalid() && !handle.0.is_null() {
+                return MmcssGuard { handle, revert: Some(rev_fn) };
+            }
+        }
+        MmcssGuard { handle: HANDLE::default(), revert: None }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(rev) = self.revert {
+            if !self.handle.is_invalid() && !self.handle.0.is_null() {
+                unsafe {
+                    let _ = rev(self.handle);
+                }
+            }
+        }
+    }
+}
+
 struct TimerPeriodGuard;
 
 impl TimerPeriodGuard {
@@ -635,6 +678,9 @@ pub struct Shared {
     pub stream_size: AtomicU64,
     pub quit: AtomicBool,
     pub vsync: AtomicBool,
+    pub sharpen: AtomicBool,
+    pub viewport: Mutex<renderer::Viewport>,
+    pub viewport_dirty: AtomicBool,
     pub fatal: Mutex<Option<String>>,
     /// (connection generation, event)
     pub events: Mutex<VecDeque<(u32, crate::net::Event)>>,
@@ -795,6 +841,9 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
         stream_size: AtomicU64::new(0),
         quit: AtomicBool::new(false),
         vsync: AtomicBool::new(req.settings.vsync),
+        sharpen: AtomicBool::new(req.settings.sharpen),
+        viewport: Mutex::new(renderer::Viewport::default()),
+        viewport_dirty: AtomicBool::new(false),
         fatal: Mutex::new(None),
         events: Mutex::new(VecDeque::new()),
         decoder_name: Mutex::new(String::new()),
@@ -812,8 +861,13 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
     // Create the D3D11 device and DXGI swap chain on the HWND owner thread BEFORE showing the
     // window, installing WH_KEYBOARD_LL, or minimizing eframe's OpenGL launcher window.
     log_crumb("renderer_new_start");
-    let renderer = renderer::Renderer::new(ui.video_hwnd(), shared.size(), shared.vsync.load(Relaxed))
-        .context("这台电脑没法用 Direct3D 11 显示画面：显卡驱动没装好，或是在远程桌面 / 虚拟机里")?;
+    let renderer = renderer::Renderer::new(
+        ui.video_hwnd(),
+        shared.size(),
+        shared.vsync.load(Relaxed),
+        shared.sharpen.load(Relaxed),
+    )
+    .context("这台电脑没法用 Direct3D 11 显示画面：显卡驱动没装好，或是在远程桌面 / 虚拟机里")?;
     shared.tearing.store(renderer.tearing(), Relaxed);
     log_crumb("renderer_new_ok");
 
@@ -929,6 +983,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
     let _mf = MfGuard::startup()
         .context("这台电脑的 Windows 缺少媒体功能（N / KN 版系统），装上「媒体功能包」才能显示画面")?;
     let mut renderer = renderer;
+    let _mmcss = MmcssGuard::enter();
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
@@ -968,6 +1023,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             });
         }
         renderer.vsync = shared.vsync.load(Relaxed);
+        renderer.sharpen = shared.sharpen.load(Relaxed);
 
         let mut newest: Option<(decoder::Decoded, FrameTiming)> = None;
         let mut video = (0, 0);
@@ -1207,6 +1263,10 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
         }
 
         let mut redraw = false;
+        if shared.viewport_dirty.swap(false, Relaxed) {
+            renderer.viewport = *shared.viewport.lock().unwrap();
+            redraw = true;
+        }
         if shared.resized.swap(false, Relaxed) {
             renderer.resize(shared.size())?;
             redraw = true;

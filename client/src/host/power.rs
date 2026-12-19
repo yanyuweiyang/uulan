@@ -124,3 +124,88 @@ pub fn wait_for_monitor(have: impl Fn() -> bool) -> Option<Duration> {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+/// Enables `SE_SHUTDOWN_NAME` on the current process token for `InitiateSystemShutdownExW`.
+unsafe fn enable_shutdown_privilege() -> Result<(), String> {
+    use windows::core::w;
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut tok = HANDLE::default();
+    OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok)
+        .map_err(|e| format!("无法打开进程权限令牌：{e}"))?;
+    let mut luid = windows::Win32::Foundation::LUID::default();
+    let res = LookupPrivilegeValueW(None, w!("SeShutdownPrivilege"), &mut luid);
+    if let Err(e) = res {
+        let _ = CloseHandle(tok);
+        return Err(format!("无法查询关机权限：{e}"));
+    }
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+    };
+    let adj = AdjustTokenPrivileges(tok, false, Some(&tp), 0, None, None);
+    let _ = CloseHandle(tok);
+    adj.map_err(|e| format!("无法启用关机权限：{e}"))
+}
+
+/// Validates and returns the delayed execution closure for a remote power action.
+/// `POWER_LOCK` runs immediately; sleep/hibernate/restart/shutdown are returned as a closure
+/// to run after a short delay so the TCP acknowledgement can flush first.
+pub fn prepare_power_action(action: u8) -> Result<(&'static str, Option<Box<dyn FnOnce() + Send>>), String> {
+    use crate::proto::*;
+    use windows::Win32::System::Power::SetSuspendState;
+    use windows::Win32::System::Shutdown::{
+        InitiateSystemShutdownExW, LockWorkStation, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER,
+    };
+
+    match action {
+        POWER_LOCK => {
+            if super::system_mode() {
+                super::service::run_as_user("rundll32.exe user32.dll,LockWorkStation")
+                    .map_err(|e| format!("锁屏失败：{e}"))?;
+            } else {
+                unsafe { LockWorkStation() }.map_err(|e| format!("锁屏失败：{e}"))?;
+            }
+            Ok(("已锁定对方电脑", None))
+        }
+        POWER_SLEEP => Ok((
+            "对方电脑即将进入睡眠",
+            Some(Box::new(|| {
+                unsafe {
+                    let _ = SetSuspendState(false, false, false);
+                }
+            })),
+        )),
+        POWER_HIBERNATE => Ok((
+            "对方电脑即将进入休眠",
+            Some(Box::new(|| {
+                unsafe {
+                    let _ = SetSuspendState(true, false, false);
+                }
+            })),
+        )),
+        POWER_RESTART | POWER_SHUTDOWN => {
+            unsafe { enable_shutdown_privilege()? };
+            let reboot = action == POWER_RESTART;
+            let msg = if reboot { "对方电脑将在 3 秒后重启" } else { "对方电脑将在 3 秒后关机" };
+            Ok((
+                msg,
+                Some(Box::new(move || unsafe {
+                    let _ = InitiateSystemShutdownExW(
+                        None,
+                        None,
+                        3,
+                        false,
+                        reboot,
+                        SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED,
+                    );
+                })),
+            ))
+        }
+        _ => Err("不支持的电源操作".into()),
+    }
+}

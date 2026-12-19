@@ -72,6 +72,10 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Displays as discovery and HelloAck list them.
     fn displays(&self) -> Vec<DisplayInfo>;
+    /// Primary physical MAC address for Wake-on-LAN discovery replies.
+    fn primary_mac(&self) -> Option<[u8; 6]> {
+        None
+    }
     /// Copied files and browsing: None if this host doesn't answer the file connection.
     fn files(&self) -> Option<Arc<dyn Files>> {
         None
@@ -118,6 +122,10 @@ pub trait HostSession: Send + Sync {
     /// What is copied here, for T_FILE_PULL.
     fn copied_files(&self) -> Result<Vec<PathBuf>, String> {
         Err("这台电脑不支持取回复制的文件".into())
+    }
+    /// Remote power action (`POWER_LOCK` .. `POWER_SHUTDOWN`).
+    fn power_action(&self, _action: u8) -> Result<String, String> {
+        Err("这台电脑不支持远程电源操作".into())
     }
     /// Whether the calling thread may wait for a privacy screen change to finish when the
     /// session ends. Not one the change itself needs (a Mac's main thread, for the cover).
@@ -237,6 +245,12 @@ pub type LinkSource = Arc<dyn Fn(Duration) -> Option<FileLink> + Send + Sync>;
 /// The platform clipboard. Copies made here go to `SessionLink::copied`.
 pub trait Clipboard: Send + Sync {
     fn apply_text(&self, text: String);
+    fn apply_html(&self, plain: String, _html: Vec<u8>) {
+        self.apply_text(plain);
+    }
+    fn apply_rtf(&self, plain: String, _rtf: Vec<u8>) {
+        self.apply_text(plain);
+    }
     /// The viewer copied files: offer them here, fetched over `link` when pasted.
     fn offer_files(&self, clip: uulan_core::files::ClipFiles, link: LinkSource);
     fn withdraw_files(&self);
@@ -252,6 +266,8 @@ pub trait Clipboard: Send + Sync {
 #[derive(Debug)]
 pub enum Copied {
     Text(String),
+    Html(String, Vec<u8>),
+    Rtf(String, Vec<u8>),
     Files(Vec<PathBuf>),
     Image(Vec<u8>),
     /// Files were copied and now something else was: withdraw them.

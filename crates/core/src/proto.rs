@@ -81,8 +81,20 @@ pub const T_CHROMA: u8 = 0x26;
 /// small ones do (a VPN or tunnel with a small MTU that drops them without a word). Older hosts
 /// ignore it.
 pub const T_SMALL_PACKETS: u8 = 0x27;
+/// Client -> host: u8 POWER_*; Host -> client: u8 status (0 = ok, 1 = err) + UTF-8 message.
+pub const T_POWER_ACTION: u8 = 0x28;
+/// Host -> client: u8 frozen (1 = remote input paused by host HUD/hotkey, 0 = active).
+pub const T_INPUT_FROZEN: u8 = 0x29;
+pub const POWER_LOCK: u8 = 0;
+pub const POWER_SLEEP: u8 = 1;
+pub const POWER_HIBERNATE: u8 = 2;
+pub const POWER_RESTART: u8 = 3;
+pub const POWER_SHUTDOWN: u8 = 4;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
+
+/// Display id requesting side-by-side GPU composite of all physical displays on the host.
+pub const ALL_DISPLAYS: u32 = u32::MAX;
 
 // Hello flags / granted flags
 pub const F_CURSOR_IN_VIDEO: u8 = 1 << 0;
@@ -112,6 +124,11 @@ pub const CLIP_FILES: u8 = 1;
 /// fetched over the file connection right away and put on the receiver's clipboard as a picture.
 /// Older peers ignore the format.
 pub const CLIP_IMAGE: u8 = 2;
+/// Bidirectional (under CAP_CLIP_RICH): HTML Format payload (`u32 plain_len + plain_utf8 + html_bytes`).
+pub const CLIP_HTML: u8 = 3;
+/// Bidirectional (under CAP_CLIP_RICH): Rich Text Format payload (`u32 plain_len + plain_utf8 + rtf_bytes`).
+pub const CLIP_RTF: u8 = 4;
+pub const CLIP_RICH_MAX_BYTES: usize = 900 * 1024;
 
 // Telemetry / StreamTargets schema & flag bits
 /// 2 = schema 1 + u32 pkts_expected_big, u32 pkts_missing_big (frames > BIG_FRAME_PKTS fragments).
@@ -176,6 +193,18 @@ pub const FILE_DIR_LIST: u8 = 0x4E;
 /// Client -> host: u32 req, u16 n, n x str16 path: send these (files, folders) as one batch into
 /// the client's Downloads (FILE_FOR_SAVE + u32 req). FILE_REQ_FAILED if it can't.
 pub const FILE_FETCH: u8 = 0x4F;
+/// Receiver -> sender: u32 batch_id, u64 offset, u32 tail_len, str16 tail_sha256.
+pub const FILE_RESUME_REQ: u8 = 0x50;
+/// Sender -> receiver: u32 batch_id, u64 accepted_offset.
+pub const FILE_RESUME_ACK: u8 = 0x51;
+/// Client -> host: u32 req, str16 parent_dir, str16 name.
+pub const FILE_MKDIR: u8 = 0x52;
+/// Client -> host: u32 req, str16 old_path, str16 new_name.
+pub const FILE_RENAME: u8 = 0x53;
+/// Client -> host: u32 req, u16 n, n x str16 path.
+pub const FILE_DELETE: u8 = 0x54;
+/// Host -> client: u32 req, u8 status (0 = ok, 1 = err), str16 msg.
+pub const FILE_OP_RES: u8 = 0x55;
 /// FILE_DIR flags: list hidden files too.
 pub const FILE_DIR_HIDDEN: u8 = 1;
 /// FILE_DIR_LIST entry kinds: a file, a folder, a drive / volume, a place (home, Desktop, ...).
@@ -191,13 +220,15 @@ pub const FILE_FOR_PASTE: u8 = 1;
 pub const FILE_FOR_FETCH: u8 = 2;
 pub const FILE_FOR_STREAM: u8 = 3;
 pub const FILE_CHUNK: usize = 256 * 1024;
-/// FILE_BATCH_END status: complete / failed on the sending side / cancelled by its user.
+/// FILE_BATCH_END status: complete / failed on the sending side / cancelled by its user / paused.
 pub const FILE_END_OK: u8 = 0;
 pub const FILE_END_FAILED: u8 = 1;
 pub const FILE_END_CANCELLED: u8 = 2;
-/// FILE_CANCEL reason: the receiver can't take it (disk full, ...) / its user cancelled.
+pub const FILE_END_PAUSED: u8 = 3;
+/// FILE_CANCEL reason: the receiver can't take it (disk full, ...) / its user cancelled / paused for resume.
 pub const FILE_CANCEL_ERROR: u8 = 0;
 pub const FILE_CANCEL_USER: u8 = 1;
+pub const FILE_CANCEL_PAUSE: u8 = 2;
 
 // UDP
 pub const U_VIDEO: u8 = 0x10;
@@ -210,6 +241,7 @@ pub const U_HEARTBEAT: u8 = 0x16;
 pub const U_MOUSE_REL: u8 = 0x17;
 pub const U_AUDIO: u8 = 0x18;
 pub const U_TELEMETRY: u8 = 0x19;
+pub const U_VIDEO_FEC: u8 = 0x1A;
 
 // LAN discovery (UDP, control port + 2)
 pub const D_REQUEST: u8 = 0x30;
@@ -246,6 +278,16 @@ pub const CAP_INPUT_BLOCKED: u32 = 1 << 8;
 pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
 /// HEVC region updates (`regions`), granted per session through the Hello's stream trailer.
 pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
+// Local Windows/cross-crate extensions occupy the high half of `caps` (and the trailing `ext_flags`
+// u32 on T_HELLO) so bits 0..=15 remain reserved for upstream v1.0.0+ capabilities.
+pub const CAP_ALL_DISPLAYS: u32 = 1 << 16;
+pub const CAP_POWER_CTL: u32 = 1 << 17;
+pub const CAP_CLIP_RICH: u32 = 1 << 18;
+pub const CAP_FILE_MGMT: u32 = 1 << 19;
+pub const CAP_HOST_HUD: u32 = 1 << 20;
+pub const CAP_FEC: u32 = 1 << 21;
+pub const EXT_CAPS_VIEWER: u32 =
+    CAP_ALL_DISPLAYS | CAP_POWER_CTL | CAP_CLIP_RICH | CAP_FILE_MGMT | CAP_HOST_HUD | CAP_FEC;
 
 /// What a host that sends no capability field can do.
 pub fn legacy_caps(host_os: u8) -> u32 {
@@ -388,4 +430,29 @@ pub fn read_displays(r: &mut Reader) -> Option<Vec<DisplayInfo>> {
         v.push(DisplayInfo { id: r.u32()?, width: r.u16()?, height: r.u16()?, main: r.u8()? != 0, name: r.str8()? });
     }
     Some(v)
+}
+
+/// `[format: u8][plain_len: u32][plain_utf8][rich_bytes]`.
+/// Returns `None` if `format` is unsupported or total size exceeds `CLIP_RICH_MAX_BYTES`.
+pub fn encode_rich_clipboard(format: u8, plain: &str, rich: &[u8]) -> Option<Vec<u8>> {
+    if !matches!(format, CLIP_HTML | CLIP_RTF) || rich.is_empty() {
+        return None;
+    }
+    let plain_bytes = plain.as_bytes();
+    let total = 1usize.checked_add(4)?.checked_add(plain_bytes.len())?.checked_add(rich.len())?;
+    if total > CLIP_RICH_MAX_BYTES {
+        return None;
+    }
+    let mut w = Writer::with_capacity(total);
+    w.u8(format).u32(plain_bytes.len() as u32).bytes(plain_bytes).bytes(rich);
+    Some(w.0)
+}
+
+/// Decodes a rich clipboard payload after its leading `format` byte (`CLIP_HTML` / `CLIP_RTF`).
+pub fn decode_rich_clipboard(body_after_format: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut r = Reader::new(body_after_format);
+    let plain_len = r.u32()? as usize;
+    let plain = String::from_utf8_lossy(r.bytes(plain_len)?).into_owned();
+    let rich = r.rest().to_vec();
+    (!rich.is_empty()).then_some((plain, rich))
 }

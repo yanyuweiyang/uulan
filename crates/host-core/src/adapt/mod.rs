@@ -4,9 +4,11 @@
 //! Only a link that is clearly full is acted on at once (AdaptiveController::on_report).
 
 pub mod controller;
+pub mod fec;
 pub mod pace;
 
 pub use controller::{AdaptiveController, OneSecMetrics, RateChange};
+pub use fec::FecController;
 pub use pace::PaceController;
 
 use crate::stats::StageSummary;

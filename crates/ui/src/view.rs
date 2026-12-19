@@ -16,7 +16,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, Theme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, FPS_CHOICES};
+use uulan_core::config::{Appearance, CodecPref, HotkeyConfig, HotkeyMods, Quality, Resolution, FPS_CHOICES};
 use uulan_core::discovery::Found;
 use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
 
@@ -78,6 +78,14 @@ pub struct MainView {
     host_pw: Entity<InputState>,
     editing_host_pw: bool,
     host_pw_error: Option<&'static str>,
+    /// Inline MAC address editor on an offline SavedHost row.
+    editing_mac: Option<(String, u16)>,
+    mac_input: Entity<InputState>,
+    mac_error: Option<&'static str>,
+    /// Hotkey customization capture state (`slot` name, error message, focus handle).
+    capturing_hotkey: Option<&'static str>,
+    hotkey_error: Option<(&'static str, String)>,
+    hotkey_focus: FocusHandle,
     /// The privacy screen's picture as the 设置 page shows it: None until read, then Some(None)
     /// for black. And why the last pick was refused.
     privacy_img: Option<Option<Arc<Image>>>,
@@ -134,6 +142,7 @@ impl MainView {
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
         let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
+        let mac_input = cx.new(|cx| InputState::new(window, cx).placeholder("AA:BB:CC:DD:EE:FF"));
         let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
         let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
         let codec = cx.new(|cx| SelectState::new(codec_items, Some(IndexPath::new(codec_ix)), window, cx));
@@ -172,6 +181,14 @@ impl MainView {
             InputEvent::PressEnter { .. } => this.save_host_password(cx),
             InputEvent::Change if this.host_pw_error.is_some() => {
                 this.host_pw_error = None;
+                cx.notify();
+            }
+            _ => {}
+        }));
+        subs.push(cx.subscribe_in(&mac_input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.save_mac(cx),
+            InputEvent::Change if this.mac_error.is_some() => {
+                this.mac_error = None;
                 cx.notify();
             }
             _ => {}
@@ -235,6 +252,12 @@ impl MainView {
             show_host_password: false,
             host_pw,
             editing_host_pw: false,
+            editing_mac: None,
+            mac_input,
+            mac_error: None,
+            capturing_hotkey: None,
+            hotkey_error: None,
+            hotkey_focus: cx.focus_handle(),
             privacy_img: None,
             privacy_img_error: None,
             privacy_img_note: None,
@@ -283,6 +306,36 @@ impl MainView {
         }
     }
 
+    fn edit_mac(&mut self, addr: &str, port: u16, cur: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let val = cur.unwrap_or("").to_string();
+        self.mac_input.update(cx, |i, cx| i.set_value(val, window, cx));
+        let focus = self.mac_input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.editing_mac = Some((addr.to_string(), port));
+        self.mac_error = None;
+        cx.notify();
+    }
+
+    fn save_mac(&mut self, cx: &mut Context<Self>) {
+        let Some((addr, port)) = self.editing_mac.clone() else { return };
+        let typed = self.mac_input.read(cx).value().trim().to_string();
+        let mac = if typed.is_empty() {
+            None
+        } else if let Some(parsed) = uulan_core::wol::parse_mac(&typed) {
+            Some(uulan_core::wol::format_mac(parsed))
+        } else {
+            self.mac_error = Some("MAC 格式不对（例如 AA:BB:CC:DD:EE:FF）");
+            cx.notify();
+            return;
+        };
+        self.editing_mac = None;
+        self.mac_error = None;
+        self.state.update(cx, |s, cx| {
+            s.set_host_mac(&addr, port, mac);
+            cx.notify();
+        });
+    }
+
     fn target(&self, cx: &App) -> Option<(String, u16)> {
         parse_target(&self.addr.read(cx).value())
     }
@@ -309,14 +362,20 @@ impl MainView {
         let s = self.state.read(cx);
         let displays: Vec<DisplayInfo> =
             target.as_ref().and_then(|(a, p)| s.found_for(a, *p)).map(|f| f.displays.clone()).unwrap_or_default();
-        let ids: Vec<u32> = displays.iter().map(|d| d.id).collect();
+        let mut ids: Vec<u32> = displays.iter().map(|d| d.id).collect();
+        if displays.len() >= 2 {
+            ids.push(uulan_core::proto::ALL_DISPLAYS);
+        }
         let mut current = s.display_id;
         if !displays.is_empty() && !ids.contains(&current) {
             current = displays.iter().find(|d| d.main).map_or(0, |d| d.id);
         }
         let ids_changed = ids != self.display_ids;
         if ids_changed {
-            let items: Choices = displays.iter().map(|d| display_label(d).into()).collect();
+            let mut items: Choices = displays.iter().map(|d| display_label(d).into()).collect();
+            if displays.len() >= 2 {
+                items.push("全部屏幕（并排总览）".into());
+            }
             let ix = ids.iter().position(|i| *i == current).map(IndexPath::new);
             self.display.update(cx, |sel, cx| {
                 sel.set_items(items, window, cx);
@@ -561,6 +620,7 @@ impl MainView {
         let busy = s.running.is_some();
         let scanning = s.scanning;
         let found = s.found.clone();
+        let waking_target = s.waking.as_ref().map(|w| (w.addr.clone(), w.port));
         let recent: Vec<_> = s
             .cfg
             .hosts
@@ -590,33 +650,107 @@ impl MainView {
             for (i, h) in recent.iter().enumerate() {
                 let selected = target.as_ref().is_some_and(|(a, p)| *a == h.addr && *p == h.port);
                 let title = if h.name.is_empty() { h.addr.clone() } else { h.name.clone() };
-                let sub = format!("{}  ·  离线或未响应", target_string(&h.addr, h.port));
+                let sub = match &h.mac {
+                    Some(m) => format!("{}  ·  {m}  ·  离线或未响应", target_string(&h.addr, h.port)),
+                    None => format!("{}  ·  离线或未响应", target_string(&h.addr, h.port)),
+                };
                 let (a, p) = (h.addr.clone(), h.port);
                 let (a2, p2) = (h.addr.clone(), h.port);
-                g = g.child(
-                    list_row(("recent", i), selected, &theme)
-                        .child(dot(theme.muted_foreground.opacity(0.5)))
-                        .child(card_text(title, sub, os_name(h.os), false, &theme))
-                        .child(
-                            Button::new(("forget", i))
-                                .icon(IconName::X)
-                                .ghost()
-                                .xsmall()
-                                .tooltip("从列表中删除")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let (a, p) = (a2.clone(), p2);
-                                    this.state.update(cx, |s, cx| {
-                                        s.forget(&a, p);
-                                        cx.notify();
-                                    });
-                                })),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.state.read(cx).running.is_none() {
-                                this.pick(&a, p, window, cx);
-                            }
-                        })),
-                );
+                let (a_wake, p_wake) = (h.addr.clone(), h.port);
+                let (a_mac, p_mac, cur_mac) = (h.addr.clone(), h.port, h.mac.clone());
+                let is_waking = waking_target.as_ref().is_some_and(|(wa, wp)| *wa == h.addr && *wp == h.port);
+                let is_editing_mac = self.editing_mac.as_ref().is_some_and(|(ea, ep)| *ea == h.addr && *ep == h.port);
+                let has_mac = h.mac.as_deref().and_then(uulan_core::wol::parse_mac).is_some();
+
+                let mut row = list_row(("recent", i), selected, &theme)
+                    .child(dot(theme.muted_foreground.opacity(0.5)))
+                    .child(card_text(title, sub, os_name(h.os), false, &theme));
+                if has_mac {
+                    row = row.child(
+                        Button::new(("wake", i))
+                            .label(if is_waking { "唤醒中" } else { "唤醒" })
+                            .ghost()
+                            .xsmall()
+                            .loading(is_waking)
+                            .disabled(busy)
+                            .tooltip("发送 Wake-on-LAN 魔术包唤醒此设备")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let (a, p) = (a_wake.clone(), p_wake);
+                                this.state.update(cx, |s, cx| s.wake_host(&a, p, None, cx));
+                            })),
+                    );
+                }
+                row = row
+                    .child(
+                        Button::new(("edit-mac", i))
+                            .label("MAC")
+                            .ghost()
+                            .xsmall()
+                            .tooltip("设置或修改 MAC 地址（用于局域网唤醒）")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.edit_mac(&a_mac, p_mac, cur_mac.as_deref(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("forget", i))
+                            .icon(IconName::X)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("从列表中删除")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let (a, p) = (a2.clone(), p2);
+                                this.state.update(cx, |s, cx| {
+                                    s.forget(&a, p);
+                                    cx.notify();
+                                });
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.state.read(cx).running.is_none() {
+                            this.pick(&a, p, window, cx);
+                        }
+                    }));
+                g = g.child(row);
+                if is_editing_mac {
+                    let mac_err = self.mac_error;
+                    g = g.child(
+                        v_flex()
+                            .px_3()
+                            .py_2()
+                            .gap_1p5()
+                            .bg(theme.list_hover)
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().text_xs().text_color(theme.muted_foreground).child("MAC 地址"))
+                                    .child(Input::new(&self.mac_input).w(px(190.)))
+                                    .child(
+                                        Button::new(("save-mac", i))
+                                            .primary()
+                                            .xsmall()
+                                            .label("保存")
+                                            .on_click(cx.listener(|this, _, _, cx| this.save_mac(cx))),
+                                    )
+                                    .child(
+                                        Button::new(("cancel-mac", i))
+                                            .ghost()
+                                            .xsmall()
+                                            .label("取消")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.editing_mac = None;
+                                                this.mac_error = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when_some(mac_err, |d, err| {
+                                d.child(div().text_xs().text_color(theme.danger).child(err))
+                            }),
+                    );
+                }
             }
             g
         });
@@ -787,6 +921,14 @@ impl MainView {
             }
         });
         let message = s.message.as_ref().map(|m| (m.error, m.text.clone()));
+        let waking = s.waking.clone();
+        let wake_retry = s.last_failed_target.as_ref().and_then(|(fa, fp)| {
+            (s.running.is_none() && waking.is_none())
+                .then(|| s.cfg.host(fa, *fp))
+                .flatten()
+                .filter(|h| h.mac.as_deref().and_then(uulan_core::wol::parse_mac).is_some())
+                .map(|h| (h.addr.clone(), h.port))
+        });
         let show_display = !self.display_ids.is_empty();
         let field_w = px(330.);
 
@@ -848,9 +990,49 @@ impl MainView {
                             .gap_1()
                             .child(summary)
                             .children(status.map(|t| div().text_sm().text_color(theme.muted_foreground).child(t)))
+                            .when_some(waking.clone(), |d, w| {
+                                d.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(status_item(
+                                            theme.ring,
+                                            format!("正在唤醒「{}」并等待上线… {}s / 45s", w.name, w.elapsed_secs),
+                                        ))
+                                        .child(
+                                            Button::new("cancel-wake")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("取消唤醒")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.cancel_wake();
+                                                        cx.notify();
+                                                    });
+                                                })),
+                                        ),
+                                )
+                            })
                             .children(message.map(|(err, t)| {
                                 div().text_sm().text_color(if err { theme.danger } else { theme.muted_foreground }).child(t)
-                            })),
+                            }))
+                            .when_some(wake_retry, |d, (wa, wp)| {
+                                d.child(
+                                    h_flex().pt_1().child(
+                                        Button::new("wake-reconnect")
+                                            .small()
+                                            .label("发送 WOL 唤醒并等待连接")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let pw = this.password.read(cx).value().to_string();
+                                                let target_s = target_string(&wa, wp);
+                                                this.state.update(cx, |s, cx| {
+                                                    let req = s.build_connect_request(&target_s, &pw).ok();
+                                                    s.wake_host(&wa, wp, req, cx);
+                                                });
+                                            })),
+                                    ),
+                                )
+                            }),
                     )
                     .child(div().flex_none().child(action)),
             )
@@ -1073,6 +1255,7 @@ impl MainView {
                 .into_any_element();
         }
         let on = s.host_on;
+        let show_hud = s.cfg.host.show_hud;
         let pw = s.cfg.host.password.clone();
         let port = s.cfg.host.port;
         let addrs = s.local_addresses();
@@ -1283,6 +1466,22 @@ impl MainView {
                         true,
                         &theme,
                     ))
+                    .when(cfg!(windows), |g| {
+                        g.child(setting_row(
+                            "被控时显示顶部状态条",
+                            Some("被控期间在桌面顶部显示半透明状态条，可一键冻结远程输入（Ctrl+Alt+L）或断开连接；对方画面中不可见。".into()),
+                            Switch::new("host-hud").checked(show_hud).on_click(cx.listener(|this, c: &bool, _, cx| {
+                                let c = *c;
+                                this.state.update(cx, |s, cx| {
+                                    s.cfg.host.show_hud = c;
+                                    s.save();
+                                    cx.notify();
+                                });
+                            })),
+                            false,
+                            &theme,
+                        ))
+                    })
                     .child(
                         v_flex()
                             .px_4()
@@ -1475,6 +1674,12 @@ impl MainView {
             .child(
                 v_flex()
                     .gap_2()
+                    .child(section_with_hint("快捷键", "点击按键即可修改，支持自定义修饰键组合", &theme))
+                    .child(self.hotkeys_group(busy, &theme, cx)),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
                     .child(section_with_hint("收到的文件", "对方发来的和从对方下载的，控制和被控时都放在这里", &theme))
                     .child(group(&theme).child(save_dir)),
             )
@@ -1505,31 +1710,169 @@ impl MainView {
             .into_any_element()
     }
 
+    fn apply_hotkey_slot(&mut self, slot: &'static str, sc: u16, cx: &mut Context<Self>) {
+        let mut hk = self.state.read(cx).cfg.settings.hotkeys.clone();
+        if let Some(dup) = hk.find_conflict(slot, sc) {
+            self.hotkey_error = Some((slot, format!("该按键已被「{dup}」占用")));
+            cx.notify();
+            return;
+        }
+        hk.set_slot(slot, sc);
+        self.capturing_hotkey = None;
+        self.hotkey_error = None;
+        self.state.update(cx, |s, cx| {
+            s.cfg.settings.hotkeys = hk;
+            s.save();
+            cx.notify();
+        });
+    }
+
+    fn hotkeys_group(&mut self, busy: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let hk = self.state.read(cx).cfg.settings.hotkeys.clone();
+        let mods_ix = HotkeyMods::ALL.iter().position(|m| *m == hk.mods);
+        let mods_ctrl = segmented(
+            "hotkey-mods",
+            HotkeyMods::ALL.iter().map(|m| m.label().to_string()).collect(),
+            mods_ix,
+            busy,
+            theme,
+            cx.listener(|this, ix: &usize, _, cx| {
+                if let Some(&m) = HotkeyMods::ALL.get(*ix) {
+                    this.state.update(cx, |s, cx| {
+                        s.cfg.settings.hotkeys.mods = m;
+                        s.save();
+                        cx.notify();
+                    });
+                }
+            }),
+        );
+        let mut box_el = group(theme)
+            .child(setting_row(
+                "修饰键组合",
+                Some("触发以下本地快捷键时需同时按下的修饰键".into()),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(mods_ctrl)
+                    .child(
+                        Button::new("hotkey-reset")
+                            .label("恢复默认")
+                            .small()
+                            .ghost()
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.capturing_hotkey = None;
+                                this.hotkey_error = None;
+                                this.state.update(cx, |s, cx| {
+                                    s.cfg.settings.hotkeys = HotkeyConfig::default();
+                                    s.save();
+                                    cx.notify();
+                                });
+                            })),
+                    ),
+                true,
+                theme,
+            ));
+
+        for (idx, (slot, label, sc)) in hk.slots().into_iter().enumerate() {
+            let capturing = self.capturing_hotkey == Some(slot);
+            let err_msg = self.hotkey_error.as_ref().filter(|(s, _)| *s == slot).map(|(_, m)| m.clone());
+            let badge = if capturing {
+                "请按键…".to_string()
+            } else {
+                hk.format_shortcut(!cfg!(target_os = "macos"), sc).unwrap_or_else(|| "已禁用".into())
+            };
+            let btn = Button::new(("hotkey-slot", idx))
+                .label(badge)
+                .small()
+                .when(!capturing, |b| b.outline())
+                .when(capturing, |b| b.primary())
+                .disabled(busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.capturing_hotkey == Some(slot) {
+                        this.capturing_hotkey = None;
+                        this.hotkey_error = None;
+                    } else {
+                        this.capturing_hotkey = Some(slot);
+                        this.hotkey_error = None;
+                        window.focus(&this.hotkey_focus, cx);
+                    }
+                    cx.notify();
+                }));
+
+            let picker = capturing.then(|| {
+                let quick_keys = HotkeyConfig::letter_scancodes().iter().copied();
+                h_flex()
+                    .px_4()
+                    .pb_3()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(quick_keys.map(|(ksc, kname)| {
+                        Button::new(("hk-pick", ksc as usize))
+                            .label(kname)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| this.apply_hotkey_slot(slot, ksc, cx)))
+                    }))
+                    .child(
+                        Button::new(("hk-disable", idx))
+                            .label("禁用")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, _, cx| this.apply_hotkey_slot(slot, 0, cx))),
+                    )
+                    .child(
+                        Button::new(("hk-cancel", idx))
+                            .label("取消")
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.capturing_hotkey = None;
+                                this.hotkey_error = None;
+                                cx.notify();
+                            })),
+                    )
+            });
+
+            box_el = box_el
+                .child(setting_row(
+                    label,
+                    err_msg.map(SharedString::from),
+                    btn,
+                    false,
+                    theme,
+                ))
+                .children(picker);
+        }
+        box_el
+    }
+
     fn about_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let dir = uulan_core::config::data_dir().map(|d| d.display().to_string()).unwrap_or_default();
-        let keys = [
-            ('F', "全屏 / 退出全屏"),
-            ('G', "游戏模式（锁定鼠标，发送相对位移）"),
-            ('O', "打开菜单"),
-            ('T', "显示 / 隐藏全屏悬浮按钮"),
-            ('S', "显示统计"),
-            ('M', "最小化"),
-            ('Q', "断开"),
-        ];
+        let hk = self.state.read(cx).cfg.settings.hotkeys.clone();
         let mut shortcuts = group(&theme);
-        for (i, (k, d)) in keys.iter().enumerate() {
-            // Mac writes a shortcut as one key cap (⌃⌥⇧F), Windows as one per key.
-            let caps: Vec<String> =
-                if cfg!(target_os = "macos") { vec![format!("⌃⌥⇧{k}")] } else { ["Ctrl", "Alt", "Shift", &k.to_string()].map(String::from).to_vec() };
-            let combo = h_flex().gap_1().children(caps.into_iter().map(|c| kbd(c, &theme)));
+        for (i, (_, label, sc)) in hk.slots().into_iter().enumerate() {
+            let combo = if sc == 0 {
+                div().text_sm().text_color(theme.muted_foreground).child("已禁用").into_any_element()
+            } else {
+                let klabel = HotkeyConfig::scancode_label(sc);
+                let caps: Vec<String> = if cfg!(target_os = "macos") {
+                    vec![format!("{}{klabel}", hk.mods.mac_prefix())]
+                } else {
+                    let mut v: Vec<String> = hk.mods.caps().iter().map(|s| (*s).to_string()).collect();
+                    v.push(klabel);
+                    v
+                };
+                h_flex().gap_1().children(caps.into_iter().map(|c| kbd(c, &theme))).into_any_element()
+            };
             shortcuts = shortcuts.child(
                 h_flex()
                     .px_4()
                     .py_2()
                     .justify_between()
                     .when(i > 0, |d| d.border_t_1().border_color(theme.border))
-                    .child(div().text_sm().child(*d))
+                    .child(div().text_sm().child(label))
                     .child(combo),
             );
         }
@@ -1893,6 +2236,30 @@ impl Render for MainView {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .track_focus(&self.hotkey_focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let Some(slot) = this.capturing_hotkey else { return };
+                let key = ev.keystroke.key.as_str();
+                if matches!(key, "control" | "alt" | "shift" | "platform" | "meta") {
+                    return;
+                }
+                if key == "escape" {
+                    this.capturing_hotkey = None;
+                    this.hotkey_error = None;
+                    cx.notify();
+                    return;
+                }
+                if key == "backspace" || key == "delete" {
+                    this.apply_hotkey_slot(slot, 0, cx);
+                    return;
+                }
+                if let Some(sc) = HotkeyConfig::key_from_name(key) {
+                    this.apply_hotkey_slot(slot, sc, cx);
+                } else {
+                    this.hotkey_error = Some((slot, "仅支持 A–Z、0–9 或 F1–F12".into()));
+                    cx.notify();
+                }
+            }))
             .child(self.title_bar(cx))
             .child(
                 h_flex()

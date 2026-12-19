@@ -166,3 +166,146 @@ unsafe fn friendly_names() -> HashMap<String, (String, bool)> {
     }
     map
 }
+
+/// Side-by-side layout of all physical (non-virtual) displays on this host.
+#[derive(Clone, Debug)]
+pub struct CompositeLayout {
+    pub virtual_rect: RECT,
+    pub monitors: Vec<Display>,
+}
+
+impl CompositeLayout {
+    /// Computes a composite layout when at least two physical displays are attached.
+    pub fn compute(displays: &[Display]) -> Option<CompositeLayout> {
+        let mut monitors: Vec<Display> = displays.iter().filter(|d| !d.virt && d.width() > 0 && d.height() > 0).cloned().collect();
+        if monitors.len() < 2 {
+            return None;
+        }
+        monitors.sort_by_key(|d| (d.rect.left, d.rect.top, d.id));
+        let mut virtual_rect = monitors[0].rect;
+        for m in &monitors[1..] {
+            virtual_rect.left = virtual_rect.left.min(m.rect.left);
+            virtual_rect.top = virtual_rect.top.min(m.rect.top);
+            virtual_rect.right = virtual_rect.right.max(m.rect.right);
+            virtual_rect.bottom = virtual_rect.bottom.max(m.rect.bottom);
+        }
+        Some(CompositeLayout { virtual_rect, monitors })
+    }
+
+    pub fn width(&self) -> u32 {
+        (self.virtual_rect.right - self.virtual_rect.left).max(1) as u32
+    }
+
+    pub fn height(&self) -> u32 {
+        (self.virtual_rect.bottom - self.virtual_rect.top).max(1) as u32
+    }
+
+    /// Maps normalized `0..65535` coordinates on the composite canvas to desktop pixel
+    /// coordinates, clamping dead corners between unevenly sized monitors onto the nearest monitor.
+    pub fn map_normalized(&self, nx: u16, ny: u16) -> (i32, i32) {
+        let r = self.virtual_rect;
+        let w = (r.right - r.left).max(1) as i64;
+        let h = (r.bottom - r.top).max(1) as i64;
+        let x = (r.left + (nx as i64 * w / 65536) as i32).clamp(r.left, r.right - 1);
+        let y = (r.top + (ny as i64 * h / 65536) as i32).clamp(r.top, r.bottom - 1);
+        for m in &self.monitors {
+            if x >= m.rect.left && x < m.rect.right && y >= m.rect.top && y < m.rect.bottom {
+                return (x, y);
+            }
+        }
+        let mut best = (x, y);
+        let mut best_d2 = i64::MAX;
+        for m in &self.monitors {
+            let cx = x.clamp(m.rect.left, m.rect.right - 1);
+            let cy = y.clamp(m.rect.top, m.rect.bottom - 1);
+            let dx = (cx - x) as i64;
+            let dy = (cy - y) as i64;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best = (cx, cy);
+            }
+        }
+        best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mon(id: u32, left: i32, top: i32, w: i32, h: i32, main: bool) -> Display {
+        Display {
+            id,
+            name: format!("M{id}"),
+            device: format!(r"\\.\DISPLAY{id}"),
+            rect: RECT { left, top, right: left + w, bottom: top + h },
+            main,
+            vendor: 0,
+            adapter: "GPU".into(),
+            virt: false,
+        }
+    }
+
+    #[test]
+    fn single_or_virtual_returns_none() {
+        assert!(CompositeLayout::compute(&[mon(1, 0, 0, 1920, 1080, true)]).is_none());
+        let mut v = mon(2, 1920, 0, 1920, 1080, false);
+        v.virt = true;
+        assert!(CompositeLayout::compute(&[mon(1, 0, 0, 1920, 1080, true), v]).is_none());
+    }
+
+    #[test]
+    fn horizontal_and_negative_coords() {
+        let layout = CompositeLayout::compute(&[
+            mon(2, 0, 0, 1920, 1080, true),
+            mon(1, -1920, 0, 1920, 1080, false),
+        ])
+        .unwrap();
+        assert_eq!(layout.width(), 3840);
+        assert_eq!(layout.height(), 1080);
+        assert_eq!(layout.monitors[0].id, 1);
+        assert_eq!(layout.map_normalized(0, 0), (-1920, 0));
+        assert_eq!(layout.map_normalized(65535, 65535), (1919, 1079));
+        let mid = layout.map_normalized(32768, 32768);
+        assert_eq!(mid, (0, 540));
+    }
+
+    #[test]
+    fn mismatched_heights_clamp_dead_corner() {
+        // Primary 4K (0..3840, 0..2160) + secondary 1080p (3840..5760, 0..1080).
+        // Bottom-right quadrant (x >= 3840, y > 1080) is empty dead space.
+        let layout = CompositeLayout::compute(&[
+            mon(1, 0, 0, 3840, 2160, true),
+            mon(2, 3840, 0, 1920, 1080, false),
+        ])
+        .unwrap();
+        assert_eq!(layout.width(), 5760);
+        assert_eq!(layout.height(), 2160);
+        // Bottom-right corner (nx=65535, ny=65535 -> raw ~(5759, 2159)): closer to 4K right edge (3839, 2159)
+        // or 1080p bottom edge (5759, 1079). Actually dx to 4K = 1920, dy to 1080p = 1080 -> clamps onto 1080p!
+        let (x, y) = layout.map_normalized(65535, 65535);
+        assert!(
+            layout.monitors.iter().any(|m| x >= m.rect.left && x < m.rect.right && y >= m.rect.top && y < m.rect.bottom),
+            "clamped point ({x}, {y}) must lie inside a real monitor"
+        );
+        // Point just below 1080p right next to 4K edge: should clamp to 4K right edge (3839, y).
+        let (x2, y2) = layout.map_normalized(45000, 60000);
+        assert!(
+            layout.monitors.iter().any(|m| x2 >= m.rect.left && x2 < m.rect.right && y2 >= m.rect.top && y2 < m.rect.bottom),
+            "clamped point ({x2}, {y2}) must lie inside a real monitor"
+        );
+    }
+
+    #[test]
+    fn vertical_stack() {
+        let layout = CompositeLayout::compute(&[
+            mon(1, 0, 0, 2560, 1440, true),
+            mon(2, 0, -1080, 1920, 1080, false),
+        ])
+        .unwrap();
+        assert_eq!(layout.width(), 2560);
+        assert_eq!(layout.height(), 2520);
+        assert_eq!(layout.map_normalized(0, 0), (0, -1080));
+    }
+}

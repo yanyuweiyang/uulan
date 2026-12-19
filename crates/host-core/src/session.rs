@@ -3,7 +3,7 @@
 //! file connection. The platform only opens capture/encode, injects input and reads/writes its
 //! clipboard (platform.rs).
 
-use crate::adapt::{Action, Adaptation, AdaptiveController, HostInterval, PaceController};
+use crate::adapt::{Action, Adaptation, AdaptiveController, FecController, HostInterval, PaceController};
 use crate::hello::{self, Hello, HelloAck, HelloError};
 use crate::platform::*;
 use crate::privacy::PrivacyCtl;
@@ -73,6 +73,7 @@ enum Cmd {
 /// The session as the platform's adapters reach it: messages to the viewer and events.
 pub struct SessionLink {
     token: u32,
+    ext_flags: AtomicU32,
     tcp: Mutex<TcpStream>,
     hello_sent: AtomicBool,
     stopped: AtomicBool,
@@ -89,6 +90,7 @@ impl SessionLink {
     pub(crate) fn new(tcp: TcpStream, token: u32) -> Arc<Self> {
         Arc::new(SessionLink {
             token,
+            ext_flags: AtomicU32::new(0),
             tcp: Mutex::new(tcp),
             hello_sent: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -151,6 +153,20 @@ impl SessionLink {
         let mut b = vec![app.is_some() as u8];
         b.extend_from_slice(app.unwrap_or("").as_bytes());
         self.send(T_INPUT_BLOCKED, &b);
+    }
+
+    /// Tells the viewer that the host HUD/hotkey froze or resumed remote input (only if negotiated).
+    pub fn input_frozen(&self, frozen: bool) {
+        if self.ext_flags.load(Relaxed) & CAP_HOST_HUD != 0 {
+            self.send(T_INPUT_FROZEN, &[frozen as u8]);
+        }
+    }
+
+    /// Ends the session cleanly from the host side (e.g. HUD Disconnect button).
+    pub fn disconnect(&self) {
+        if let Some(s) = self.session.get().and_then(|w| w.upgrade()) {
+            s.stop("disconnected on the host", BYE_CLOSED_ON_HOST);
+        }
     }
 
     /// Ends the session from a worker thread: the viewer is told why (worth a reconnect), then
@@ -240,6 +256,7 @@ pub struct Session {
     /// Files copied here, for the viewer to paste.
     shelf: Arc<Shelf>,
     file_clip_bidir: AtomicBool,
+    ext_flags: u32,
     input: Mutex<Option<Arc<dyn Input>>>,
     clipboard: Mutex<Option<Arc<dyn Clipboard>>>,
     cursor: Mutex<Option<Box<dyn Cursor>>>,
@@ -404,6 +421,30 @@ impl Session {
                 w.u8(CLIP_TEXT).bytes(text.as_bytes());
                 send(&w.0);
             }
+            Copied::Html(plain, html) => {
+                self.shelf.clear();
+                if self.ext_flags & CAP_CLIP_RICH != 0 {
+                    if let Some(payload) = encode_rich_clipboard(CLIP_HTML, &plain, &html) {
+                        send(&payload);
+                        return;
+                    }
+                }
+                let mut w = Writer::with_capacity(plain.len() + 1);
+                w.u8(CLIP_TEXT).bytes(plain.as_bytes());
+                send(&w.0);
+            }
+            Copied::Rtf(plain, rtf) => {
+                self.shelf.clear();
+                if self.ext_flags & CAP_CLIP_RICH != 0 {
+                    if let Some(payload) = encode_rich_clipboard(CLIP_RTF, &plain, &rtf) {
+                        send(&payload);
+                        return;
+                    }
+                }
+                let mut w = Writer::with_capacity(plain.len() + 1);
+                w.u8(CLIP_TEXT).bytes(plain.as_bytes());
+                send(&w.0);
+            }
             Copied::Files(paths) => {
                 let clip = {
                     // Counted as the user who copied them (the files are sent that way too).
@@ -518,6 +559,24 @@ impl Session {
                     p.image_chunk(&mut r);
                 }
             }
+            T_POWER_ACTION => {
+                let Some(action) = r.u8() else { return };
+                let res = if self.ext_flags & CAP_POWER_CTL == 0 {
+                    Err("被控端未启用远程电源控制".into())
+                } else {
+                    match self.platform.get() {
+                        Some(p) => p.power_action(action),
+                        None => Err("会话尚未就绪".into()),
+                    }
+                };
+                let (status, msg) = match res {
+                    Ok(m) => (0u8, m),
+                    Err(m) => (1u8, m),
+                };
+                let mut w = Writer::with_capacity(1 + msg.len());
+                w.u8(status).bytes(msg.as_bytes());
+                self.link.send(T_POWER_ACTION, &w.0);
+            }
             T_CLIPBOARD => {
                 let Some(cb) = self.clipboard.lock().unwrap().clone() else { return };
                 let bidir = self.file_clip_bidir.load(Relaxed);
@@ -525,6 +584,16 @@ impl Session {
                     Some(CLIP_TEXT) => {
                         if let Ok(text) = String::from_utf8(r.rest().to_vec()) {
                             cb.apply_text(text);
+                        }
+                    }
+                    Some(CLIP_HTML) => {
+                        if let Some((plain, html)) = decode_rich_clipboard(r.rest()) {
+                            cb.apply_html(plain, html);
+                        }
+                    }
+                    Some(CLIP_RTF) => {
+                        if let Some((plain, rtf)) = decode_rich_clipboard(r.rest()) {
+                            cb.apply_rtf(plain, rtf);
                         }
                     }
                     Some(CLIP_FILES) if bidir => {
@@ -604,6 +673,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let Ok(peer) = stream.peer_addr() else { return };
     let IpAddr::V4(ip) = peer.ip() else { return };
     let _ = stream.set_nodelay(true);
+    uulan_core::net::enable_tcp_keepalive(&stream);
     log(format!("TCP connection from {peer}"));
     let Ok(mut rd) = stream.try_clone() else { return };
     let _ = rd.set_read_timeout(Some(Duration::from_secs(10)));
@@ -648,7 +718,9 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     let telemetry = granted & F_TELEMETRY != 0;
     let cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
     let token = random_token();
+    let ext_flags = hello.ext_flags & host.caps();
     let link = SessionLink::new(stream, token);
+    link.ext_flags.store(ext_flags, Relaxed);
     let session = Arc::new(Session {
         link: link.clone(),
         ip,
@@ -660,6 +732,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         files_cv: Condvar::new(),
         shelf: Arc::new(Shelf::default()),
         file_clip_bidir: AtomicBool::new(granted & F_FILE_CLIP_BIDIR != 0),
+        ext_flags,
         input: Mutex::new(None),
         clipboard: Mutex::new(None),
         cursor: Mutex::new(None),
@@ -853,6 +926,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             video,
             regions: RegionRates::new(ctrl.fps()),
             adapt: Adaptation::new(ctrl, PaceController::new(server.opts.pace_max_mbps), telemetry),
+            fec: FecController::default(),
             geometry,
             hidden: false,
             resize_due: false,
@@ -904,6 +978,7 @@ struct Control {
     session: Arc<Session>,
     video: Arc<dyn Video>,
     adapt: Adaptation,
+    fec: FecController,
     regions: RegionRates,
     geometry: Geometry,
     hidden: bool,
@@ -1237,6 +1312,13 @@ impl Control {
                 }
             }
         }
+        if s.ext_flags & CAP_FEC != 0 {
+            let mut g = self.fec.group_size();
+            for d in &deltas {
+                g = self.fec.on_delta(d);
+            }
+            s.udp.set_fec_group(token, g);
+        }
         self.retarget(reason);
         self.try_resize("window");
         if let Some(t) = &self.tlog {
@@ -1365,6 +1447,7 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
             log(format!("file connection from {ip}"));
             link.set_shelf(s.shelf.clone());
             link.set_browse(files.browse());
+            link.set_mgmt(s.ext_flags & CAP_FILE_MGMT != 0);
             if let Some(old) = s.files.lock().unwrap().replace(link) {
                 old.close();
             }

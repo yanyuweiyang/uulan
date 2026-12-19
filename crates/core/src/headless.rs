@@ -96,6 +96,11 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
                 Event::InputBlocked(app) => eprintln!("host drops input to an elevated window: {app:?}"),
                 Event::Notice(text) => eprintln!("notice: {text}"),
+                Event::ClipboardRich { format, plain, rich } => {
+                    eprintln!("rich clipboard (fmt={format}, {} rich bytes): {:?}", rich.len(), plain);
+                }
+                Event::PowerResult { ok, message } => eprintln!("power result (ok={ok}): {message}"),
+                Event::InputFrozen(frozen) => eprintln!("host input frozen: {frozen}"),
                 Event::Chroma(is_444) => {
                     eprintln!("host chroma subsampling: {}", if is_444 { "4:4:4" } else { "4:2:0" })
                 }

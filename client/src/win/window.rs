@@ -13,7 +13,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use super::cursor::{Cursors, Shape};
 use chrome::{Btn, TITLE_H};
-use super::renderer::fit;
+use super::renderer::{fit, Viewport};
 use super::{
     clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
     WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
@@ -70,33 +70,20 @@ const SC_LALT: u16 = 0x38;
 const SC_RALT: u16 = 0xE038;
 const SC_LSHIFT: u16 = 0x2A;
 const SC_RSHIFT: u16 = 0x36;
-const SC_F: u16 = 0x21;
-const SC_S: u16 = 0x1F;
-const SC_Q: u16 = 0x10;
-const SC_M: u16 = 0x32;
-const SC_G: u16 = 0x22;
-const SC_T: u16 = 0x14;
-const SC_O: u16 = 0x18;
-
-fn scancode_hotkey(sc: u16) -> Option<Action> {
-    let letter = match sc {
-        SC_F => 'F',
-        SC_G => 'G',
-        SC_O => 'O',
-        SC_T => 'T',
-        SC_S => 'S',
-        SC_M => 'M',
-        SC_Q => 'Q',
-        _ => return None,
-    };
-    session_ui::hotkey(letter)
-}
 
 const VIEW_CLASS: windows::core::PCWSTR = w!("uulan.view");
 const VIDEO_CLASS: windows::core::PCWSTR = w!("uulan.video");
 const BAR_CLASS: windows::core::PCWSTR = w!("uulan.bar");
 const EDGE_CLASS: windows::core::PCWSTR = w!("uulan.edge");
 const TIMER_CLIP_RETRY: usize = 4;
+const TIMER_MOUSE_FLUSH: usize = 5;
+const TIMER_HOST_CLIP_RETRY: usize = 6;
+const MOUSE_MOVE_INTERVAL: Duration = Duration::from_millis(4);
+
+enum PendingHostClip {
+    Text(String),
+    Rich { format: u8, plain: String, rich: Vec<u8> },
+}
 
 enum FileJob {
     Send(Vec<PathBuf>),
@@ -138,6 +125,7 @@ struct Ui {
     title_hover: Cell<Option<Btn>>,
     title_press: Cell<Option<Btn>>,
     edge_hover: Cell<bool>,
+    host_frozen: Cell<bool>,
     edge_press: Cell<bool>,
     /// The menu is open from the floating button (drawn lit).
     edge_menu: Cell<bool>,
@@ -165,8 +153,13 @@ struct Ui {
     /// T_HOST_ERROR: the host is closing because of a problem on its side (retry?, words).
     host_error: RefCell<Option<(bool, String)>>,
     video: Cell<(u32, u32)>,
+    viewport: Cell<Viewport>,
+    minimap_drag: Cell<bool>,
+    pan_drag: Cell<Option<(i32, i32)>>,
     buttons: Cell<u32>,
     last_mouse: Cell<Option<(u16, u16)>>,
+    last_mouse_sent_at: Cell<Option<Instant>>,
+    pending_mouse: Cell<Option<(u16, u16)>>,
     mods: Cell<u8>, // bit0 ctrl, bit1 alt, bit2 shift (physical, for local hotkeys)
     swallowed: RefCell<Vec<u16>>,
     saved: Cell<Option<(isize, WINDOWPLACEMENT)>>,
@@ -204,6 +197,8 @@ struct Ui {
     clip_notices: Arc<Mutex<VecDeque<String>>>,
     /// Counts what the host copied: a picture still being fetched is dropped when it changes.
     host_clip_gen: Cell<u64>,
+    /// Deferred host text/rich clipboard write waiting to retry after a transient busy failure.
+    pending_host_clip: RefCell<Option<(u64, PendingHostClip, u8)>>,
     /// A picture copied on the host, fetched: (host_clip_gen, PNG).
     host_image: Arc<Mutex<Option<(u64, Vec<u8>)>>>,
     bar_label: RefCell<String>,
@@ -432,6 +427,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             title_hover: Cell::new(None),
             title_press: Cell::new(None),
             edge_hover: Cell::new(false),
+            host_frozen: Cell::new(false),
             edge_press: Cell::new(false),
             edge_menu: Cell::new(false),
             edge_drag: Cell::new(None),
@@ -453,8 +449,13 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             bye: Cell::new(None),
             host_error: RefCell::new(None),
             video: Cell::new(video),
+            viewport: Cell::new(Viewport::default()),
+            minimap_drag: Cell::new(false),
+            pan_drag: Cell::new(None),
             buttons: Cell::new(0),
             last_mouse: Cell::new(None),
+            last_mouse_sent_at: Cell::new(None),
+            pending_mouse: Cell::new(None),
             mods: Cell::new(0),
             swallowed: RefCell::new(Vec::new()),
             saved: Cell::new(None),
@@ -480,6 +481,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             ole_clip,
             clip_notices,
             host_clip_gen: Cell::new(0),
+            pending_host_clip: RefCell::new(None),
             host_image: Arc::new(Mutex::new(None)),
             bar_label: RefCell::new(String::new()),
             bar_size: Cell::new((0, 0)),
@@ -754,6 +756,7 @@ impl Ui {
     }
 
     fn drop_conn(&self) {
+        self.host_frozen.set(false);
         if let Some(c) = self.conn.borrow_mut().take() {
             c.input.release_all();
         }
@@ -761,6 +764,7 @@ impl Ui {
             l.close(); // belongs to the old session's token
         }
         self.file_jobs.borrow_mut().clear();
+        *self.pending_host_clip.borrow_mut() = None;
         // Files the host copied can't be pasted from this session any more, nor its files browsed.
         self.ole_clip.withdraw();
         self.local_shelf.clear();
@@ -770,6 +774,8 @@ impl Ui {
         super::browse::close();
         *self.shared.audio.lock().unwrap() = None;
         self.buttons.set(0);
+        self.clear_pending_mouse();
+        self.last_mouse_sent_at.set(None);
     }
 
     fn start_connect(&self, tries: u32) {
@@ -954,14 +960,13 @@ impl Ui {
                     }
                 }
                 Event::Clipboard(text) => {
-                    self.host_clip_gen.set(self.host_clip_gen.get() + 1);
+                    let gen = self.host_clip_gen.get() + 1;
+                    self.host_clip_gen.set(gen);
+                    *self.pending_host_clip.borrow_mut() = None;
                     self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_) | FileJob::Image(..)));
                     self.ole_clip.invalidate();
                     self.watch.borrow_mut().remote_text();
-                    if let Some(seq) = clipboard::set_text(self.hwnd, &text) {
-                        self.clip_seq.set(seq);
-                        self.announced_file_seq.set(None);
-                    }
+                    self.apply_host_clip(gen, PendingHostClip::Text(text), 0);
                 }
                 Event::ClipboardFiles(clip) => self.on_host_copied(clip),
                 Event::StreamTargets { .. } => {
@@ -989,6 +994,29 @@ impl Ui {
                     }
                 }
                 Event::Notice(text) => self.set_notice(&text),
+                Event::ClipboardRich { format, plain, rich } => {
+                    let gen = self.host_clip_gen.get() + 1;
+                    self.host_clip_gen.set(gen);
+                    *self.pending_host_clip.borrow_mut() = None;
+                    self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_) | FileJob::Image(..)));
+                    self.ole_clip.invalidate();
+                    self.watch.borrow_mut().remote_text();
+                    self.apply_host_clip(gen, PendingHostClip::Rich { format, plain, rich }, 0);
+                }
+                Event::PowerResult { message, .. } => {
+                    if !message.is_empty() {
+                        self.set_notice(&message);
+                    }
+                }
+                Event::InputFrozen(frozen) => {
+                    self.host_frozen.set(frozen);
+                    self.invalidate_title();
+                    if frozen {
+                        self.set_notice("对方已暂停远程输入（可在对方电脑按 Ctrl+Alt+L 或点悬浮条恢复）");
+                    } else {
+                        self.set_notice("对方已恢复远程输入");
+                    }
+                }
                 Event::Chroma(chroma_444) => {
                     if let Some(c) = self.conn.borrow_mut().as_mut() {
                         c.info.chroma_444 = chroma_444;
@@ -1049,6 +1077,8 @@ impl Ui {
         match r {
             Ok(link) if current => {
                 link.set_shelf(self.local_shelf.clone());
+                let mgmt = self.conn.borrow().as_ref().is_some_and(|c| c.info.caps & crate::proto::CAP_FILE_MGMT != 0);
+                link.set_mgmt(mgmt);
                 for j in jobs {
                     self.run_file_job(&link, j);
                 }
@@ -1117,13 +1147,18 @@ impl Ui {
                 // Popup menus and this window follow the title bar's appearance.
                 let dark = !chrome::title_light();
                 chrome::prepare_menu(false, 96);
-                let host = self.conn.borrow().as_ref().map(|c| c.info.host_name.clone()).unwrap_or_default();
-                let notice = Box::new(|label: String| {
+                let (host, mgmt) = self
+                    .conn
+                    .borrow()
+                    .as_ref()
+                    .map(|c| (c.info.host_name.clone(), c.info.caps & crate::proto::CAP_FILE_MGMT != 0))
+                    .unwrap_or_default();
+                let notice = Box::new(|msg: String| {
                     if let Some(ui) = ui() {
-                        ui.set_notice(&format!("正在请对方发送{label}…"));
+                        ui.set_notice(&msg);
                     }
                 });
-                super::browse::open(self.hwnd, link.clone(), &format!("从「{host}」下载"), dark, notice);
+                super::browse::open(self.hwnd, link.clone(), &format!("文件管理器 — {host}"), dark, mgmt, notice);
             }
         }
     }
@@ -1146,6 +1181,7 @@ impl Ui {
             return;
         }
         self.host_clip_gen.set(self.host_clip_gen.get() + 1);
+        *self.pending_host_clip.borrow_mut() = None;
         self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_) | FileJob::Image(..)));
         if clip.tops.is_empty() {
             self.ole_clip.withdraw();
@@ -1173,6 +1209,34 @@ impl Ui {
                 super::log_crumb(&format!("picture copied on the host: on the clipboard ({} bytes)", png.len()));
             }
             Err(e) => super::log_crumb(&format!("picture copied on the host: {e}")),
+        }
+    }
+
+    fn apply_host_clip(&self, gen: u64, item: PendingHostClip, attempts: u8) {
+        if gen != self.host_clip_gen.get() || !self.req.borrow().settings.clipboard {
+            return;
+        }
+        let (res, desc) = match &item {
+            PendingHostClip::Text(text) => (
+                clipboard::set_text(self.hwnd, text),
+                format!("text ({} bytes)", text.len()),
+            ),
+            PendingHostClip::Rich { format, plain, rich } => (
+                clipboard::set_rich(self.hwnd, *format, plain, rich),
+                format!("rich(fmt={format}, plain={}B, rich={}B)", plain.len(), rich.len()),
+            ),
+        };
+        if let Some(seq) = res {
+            self.clip_seq.set(seq);
+            self.announced_file_seq.set(None);
+            super::log_crumb(&format!("host clip applied: {desc}, seq={seq}"));
+        } else if attempts < 5 {
+            *self.pending_host_clip.borrow_mut() = Some((gen, item, attempts + 1));
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_HOST_CLIP_RETRY, 40, None);
+            }
+        } else {
+            super::log_crumb(&format!("host clip write failed (clipboard busy): {desc}"));
         }
     }
 
@@ -1212,6 +1276,7 @@ impl Ui {
             }
             // Batches under way show in the transfer bar, the rest (done, failed, ...) as notices.
             self.xfer_event(&e);
+            super::browse::on_file_event(&e);
             if let Some(m) = e.message().filter(|_| !e.is_progress()) {
                 self.set_notice(&m);
             }
@@ -1327,6 +1392,18 @@ impl Ui {
                     input.clipboard(&text);
                 }
             }
+            Do::Html { plain, html } => {
+                self.announced_file_seq.set(None);
+                if let Some(input) = self.input() {
+                    input.clipboard_rich(crate::proto::CLIP_HTML, &plain, &html);
+                }
+            }
+            Do::Rtf { plain, rtf } => {
+                self.announced_file_seq.set(None);
+                if let Some(input) = self.input() {
+                    input.clipboard_rich(crate::proto::CLIP_RTF, &plain, &rtf);
+                }
+            }
             Do::Files(paths) => self.announce_local_files(paths, seq),
             Do::Picture(png) => {
                 let Some(clip) = self.local_shelf.offer_image(&png) else { return };
@@ -1385,7 +1462,31 @@ impl Ui {
             self.local_files_copied(paths, seq);
             return;
         }
-        let copy = if let Some(text) = clipboard::get_text(self.hwnd).filter(|t| !t.is_empty()) {
+        let rich_ok = self.conn.borrow().as_ref().is_some_and(|c| c.info.caps & crate::proto::CAP_CLIP_RICH != 0);
+        let copy = if rich_ok {
+            if let Some((fmt, plain, rich)) = clipboard::get_rich(self.hwnd, crate::proto::CLIP_RICH_MAX_BYTES)
+                .filter(|(_, plain, rich)| plain.len() + rich.len() + 8 <= crate::proto::CLIP_RICH_MAX_BYTES)
+            {
+                if fmt == crate::proto::CLIP_HTML {
+                    Copy::Html { plain, html: rich }
+                } else {
+                    Copy::Rtf { plain, rtf: rich }
+                }
+            } else if let Some(text) = clipboard::get_text(self.hwnd).filter(|t| !t.is_empty()) {
+                Copy::Text(text)
+            } else if files && clipboard::has_image() {
+                match clipboard::get_image(self.hwnd, crate::files::MAX_CLIP_IMAGE as usize) {
+                    Ok(Some(png)) => Copy::Picture(png),
+                    Ok(None) => Copy::Other,
+                    Err(e) => {
+                        super::log_crumb(&format!("local clip picture not synced: {e}"));
+                        Copy::Other
+                    }
+                }
+            } else {
+                Copy::Other
+            }
+        } else if let Some(text) = clipboard::get_text(self.hwnd).filter(|t| !t.is_empty()) {
             Copy::Text(text)
         } else if files && clipboard::has_image() {
             match clipboard::get_image(self.hwnd, crate::files::MAX_CLIP_IMAGE as usize) {
@@ -1418,19 +1519,55 @@ impl Ui {
         unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0 }
     }
 
-    /// Client pixel -> normalized 0..65535 over the letterboxed video.
+    /// Client pixel -> normalized 0..65535 over the (possibly zoomed/panned) video.
     fn map(&self, x: i32, y: i32) -> (u16, u16) {
-        let r = fit(self.client_size(), self.video.get());
-        let w = (r.right - r.left - 1).max(1) as i64;
-        let h = (r.bottom - r.top - 1).max(1) as i64;
-        let nx = ((x - r.left) as i64 * 65535 / w).clamp(0, 65535);
-        let ny = ((y - r.top) as i64 * 65535 / h).clamp(0, 65535);
-        (nx as u16, ny as u16)
+        self.viewport.get().client_to_norm(self.client_size(), self.video.get(), x, y)
+    }
+
+    fn apply_viewport(&self, mut vp: Viewport) {
+        vp.clamp();
+        self.viewport.set(vp);
+        *self.shared.viewport.lock().unwrap() = vp;
+        self.shared.viewport_dirty.store(true, Relaxed);
+        self.refresh_cursor();
+    }
+
+    fn zoom_step(&self, factor: f32, focus: Option<(i32, i32)>) {
+        if self.game.get() {
+            return;
+        }
+        let mut vp = self.viewport.get();
+        let (fx, fy) = if let Some((x, y)) = focus {
+            let r = vp.video_rect(self.client_size(), self.video.get());
+            let w = (r.right - r.left).max(1) as f32;
+            let h = (r.bottom - r.top).max(1) as f32;
+            (((x - r.left) as f32 / w).clamp(0.0, 1.0), ((y - r.top) as f32 / h).clamp(0.0, 1.0))
+        } else {
+            (0.5, 0.5)
+        };
+        vp.zoom_at(factor, fx, fy);
+        self.apply_viewport(vp);
+        self.set_notice(&if vp.is_zoomed() {
+            format!("画面缩放 {:.0}%（Ctrl+Alt+滚轮调整，或拖右下角小地图）", vp.zoom * 100.0)
+        } else {
+            "已重置为 100% 原始视野".to_string()
+        });
+    }
+
+    fn minimap_hit(&self, x: i32, y: i32) -> Option<RECT> {
+        if self.game.get() {
+            return None;
+        }
+        self.viewport
+            .get()
+            .minimap_rect(self.client_size(), self.video.get())
+            .filter(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     }
 
     fn cursor_scale(&self) -> f32 {
-        let r = fit(self.client_size(), self.video.get());
-        (r.right - r.left) as f32 / self.video.get().0.max(1) as f32
+        let vp = self.viewport.get();
+        let r = vp.video_rect(self.client_size(), self.video.get());
+        ((r.right - r.left) as f32 / self.video.get().0.max(1) as f32) * vp.zoom
     }
 
     fn current_cursor(&self) -> HCURSOR {
@@ -1467,6 +1604,53 @@ impl Ui {
         }
     }
 
+    fn clear_pending_mouse(&self) {
+        if self.pending_mouse.take().is_some() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_MOUSE_FLUSH);
+            }
+        }
+    }
+
+    fn send_mouse_move(&self, nx: u16, ny: u16) {
+        if self.last_mouse.get() == Some((nx, ny)) {
+            return;
+        }
+        let now = Instant::now();
+        let due = self.last_mouse_sent_at.get().is_none_or(|t| now.duration_since(t) >= MOUSE_MOVE_INTERVAL);
+        if due {
+            self.last_mouse.set(Some((nx, ny)));
+            self.last_mouse_sent_at.set(Some(now));
+            self.clear_pending_mouse();
+            if let Some(i) = self.input() {
+                i.mouse_move(nx, ny);
+            }
+        } else {
+            let was_none = self.pending_mouse.get().is_none();
+            self.pending_mouse.set(Some((nx, ny)));
+            if was_none {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_MOUSE_FLUSH, MOUSE_MOVE_INTERVAL.as_millis() as u32, None);
+                }
+            }
+        }
+    }
+
+    fn flush_pending_mouse(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_MOUSE_FLUSH);
+        }
+        if let Some((nx, ny)) = self.pending_mouse.take() {
+            if self.last_mouse.get() != Some((nx, ny)) {
+                self.last_mouse.set(Some((nx, ny)));
+                self.last_mouse_sent_at.set(Some(Instant::now()));
+                if let Some(i) = self.input() {
+                    i.mouse_move(nx, ny);
+                }
+            }
+        }
+    }
+
     fn button(&self, b: u8, down: bool, l: LPARAM) {
         let bit = 1u32 << b;
         let before = self.buttons.get();
@@ -1483,12 +1667,14 @@ impl Ui {
             }
             self.buttons.set(before & !bit);
         }
+        self.clear_pending_mouse();
         if let Some(input) = self.input() {
             if self.game.get() {
                 input.mouse_button_here(b, down);
             } else {
                 let (x, y) = self.map(lo(l), hi(l));
                 self.last_mouse.set(Some((x, y)));
+                self.last_mouse_sent_at.set(Some(Instant::now()));
                 input.mouse_button(b, down, x, y);
             }
         }
@@ -1506,7 +1692,11 @@ impl Ui {
             }
         }
         self.buttons.set(0);
+        self.minimap_drag.set(false);
+        self.pan_drag.set(None);
+        self.clear_pending_mouse();
         self.last_mouse.set(None);
+        self.last_mouse_sent_at.set(None);
         self.mods.set(0);
         self.swallowed.borrow_mut().clear();
         if let Some(i) = self.input() {
@@ -1559,11 +1749,14 @@ impl Ui {
             self.reconnect();
         }
         self.refresh_cursor();
-        self.set_notice(if on {
-            "游戏模式：鼠标已锁定，Ctrl+Alt+Shift+G 退出"
+        let notice = if on {
+            let hk = &self.req.borrow().settings.hotkeys;
+            let k = hk.format_shortcut(true, hk.game_mode).unwrap_or_else(|| "菜单中".to_string());
+            format!("游戏模式：鼠标已锁定，{k} 退出")
         } else {
-            "已退出游戏模式"
-        });
+            "已退出游戏模式".to_string()
+        };
+        self.set_notice(&notice);
     }
 
     fn on_raw_input(&self, l: LPARAM) {
@@ -1836,6 +2029,10 @@ impl Ui {
                         }
                     }
                     Cmd::Vsync => self.shared.vsync.store(r.settings.vsync, Relaxed),
+                    Cmd::Sharpen => {
+                        self.shared.sharpen.store(r.settings.sharpen, Relaxed);
+                        self.shared.viewport_dirty.store(true, Relaxed);
+                    }
                     _ => {}
                 }
             } else if let Cmd::Display(k) = cmd {
@@ -1848,12 +2045,30 @@ impl Ui {
                         }
                     }
                 }
+            } else if cmd == Cmd::AllDisplays {
+                if let Some((_, displays)) = &conn_info {
+                    if displays.len() >= 2 && r.display_id != crate::proto::ALL_DISPLAYS {
+                        r.display_id = crate::proto::ALL_DISPLAYS;
+                        r.native = None;
+                        reconnect = true;
+                    }
+                }
             }
         }
         match cmd {
             Cmd::Fullscreen => self.toggle_fullscreen(),
             Cmd::Game => self.toggle_game(),
             Cmd::Minimize => self.minimize(),
+            Cmd::Sharpen => {
+                let on = self.req.borrow().settings.sharpen;
+                self.set_notice(if on { "已开启非整数缩放锐化" } else { "已关闭画面锐化" });
+            }
+            Cmd::ZoomIn => self.zoom_step(1.25, None),
+            Cmd::ZoomOut => self.zoom_step(0.8, None),
+            Cmd::ZoomReset => {
+                self.apply_viewport(Viewport::default());
+                self.set_notice("已重置为 100% 原始视野");
+            }
             Cmd::Disconnect => unsafe {
                 let _ = DestroyWindow(self.hwnd);
                 return;
@@ -1906,6 +2121,30 @@ impl Ui {
                     }
                 }
             }
+            Cmd::Power(action) => {
+                use crate::proto::*;
+                let confirm_msg = match action {
+                    POWER_SLEEP => Some("确定要让被控端电脑进入睡眠吗？连接将会断开。"),
+                    POWER_HIBERNATE => Some("确定要让被控端电脑进入休眠吗？连接将会断开。"),
+                    POWER_RESTART => Some("确定要重启被控端电脑吗？未保存的工作可能会丢失。"),
+                    POWER_SHUTDOWN => Some("确定要关闭被控端电脑吗？未保存的工作可能会丢失。"),
+                    _ => None,
+                };
+                let ok = if let Some(msg) = confirm_msg {
+                    let wmsg = HSTRING::from(msg);
+                    let wtitle = HSTRING::from("远程电源操作确认");
+                    unsafe {
+                        MessageBoxW(self.hwnd, &wmsg, &wtitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+                    }
+                } else {
+                    true
+                };
+                if ok {
+                    if let Some(i) = self.input() {
+                        i.send_power_action(action);
+                    }
+                }
+            }
             _ => {}
         }
         if reconnect {
@@ -1919,17 +2158,27 @@ impl Ui {
     // ---- keyboard ---------------------------------------------------------------
 
     fn hotkey(&self, sc: u16) {
-        match scancode_hotkey(sc) {
+        let hk = self.req.borrow().settings.hotkeys.clone();
+        match session_ui::hotkey_action(&hk, sc) {
             Some(Action::Cmd(cmd)) => self.run_cmd(cmd),
             Some(Action::OpenMenu) => self.open_menu(),
             None => {}
         }
     }
 
-    /// Ctrl+Alt+Shift physically held right now, from `HOOK_MODS` (see there).
-    fn hotkey_mods_down() -> bool {
+    /// Configured hotkey modifiers physically held right now (exact match), from `HOOK_MODS`.
+    fn hotkey_mods_down(&self) -> bool {
+        use crate::config::HotkeyMods;
         let m = HOOK_MODS.load(Relaxed);
-        m & 0b000011 != 0 && m & 0b001100 != 0 && m & 0b110000 != 0
+        let ctrl = m & 0b000011 != 0;
+        let alt = m & 0b001100 != 0;
+        let shift = m & 0b110000 != 0;
+        match self.req.borrow().settings.hotkeys.mods {
+            HotkeyMods::CtrlAltShift => ctrl && alt && shift,
+            HotkeyMods::CtrlAlt => ctrl && alt && !shift,
+            HotkeyMods::AltShift => !ctrl && alt && shift,
+            HotkeyMods::CtrlShift => ctrl && !alt && shift,
+        }
     }
 
     /// Re-reads the modifiers from the system when the window gets focus. Keys pressed while it was
@@ -1988,7 +2237,7 @@ impl Ui {
                 sw.swap_remove(i);
                 return true;
             }
-        } else if scancode_hotkey(sc).is_some() && Self::hotkey_mods_down() {
+        } else if session_ui::hotkey_action(&self.req.borrow().settings.hotkeys, sc).is_some() && self.hotkey_mods_down() {
             self.swallowed.borrow_mut().push(sc);
             post(self.hwnd.0 as isize, WM_APP_HOTKEY, sc as usize);
             return true;
@@ -2048,12 +2297,15 @@ static KEY_DIAG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 unsafe extern "system" fn kb_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let _cb = CbGuard::enter(3, HWND::default(), code as u32, wparam.0, lparam.0 as usize);
     if code == HC_ACTION as i32 {
-        track_mods(&*(lparam.0 as *const KBDLLHOOKSTRUCT));
-        if let Some(ui) = ui() {
-            if !ui.menu_open.get() && GetForegroundWindow() == ui.hwnd && !IsIconic(ui.hwnd).as_bool() {
-                let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-                if ui.on_key(k) {
-                    return LRESULT(1);
+        let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        // Ignore our own / accessibility injected keys (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) to avoid loops.
+        if k.flags.0 & (LLKHF_INJECTED.0 | 0x02) == 0 {
+            track_mods(k);
+            if let Some(ui) = ui() {
+                if !ui.menu_open.get() && GetForegroundWindow() == ui.hwnd && !IsIconic(ui.hwnd).as_bool() {
+                    if ui.on_key(k) {
+                        return LRESULT(1);
+                    }
                 }
             }
         }
@@ -2134,23 +2386,59 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let (x, y) = (lo(lparam), hi(lparam));
+            if ui.minimap_drag.get() {
+                if let Some(mm) = ui.viewport.get().minimap_rect(ui.client_size(), ui.video.get()) {
+                    let mut vp = ui.viewport.get();
+                    vp.pan_from_minimap(mm, x, y);
+                    ui.apply_viewport(vp);
+                }
+                return LRESULT(0);
+            }
+            if let Some((px, py)) = ui.pan_drag.get() {
+                ui.pan_drag.set(Some((x, y)));
+                let mut vp = ui.viewport.get();
+                let dst = vp.video_rect(ui.client_size(), ui.video.get());
+                vp.pan_by_pixels(x - px, y - py, dst);
+                ui.apply_viewport(vp);
+                return LRESULT(0);
+            }
+            if ui.minimap_hit(x, y).is_some() {
+                return LRESULT(0);
+            }
             if !ui.game.get() {
                 const MK_LBUTTON: usize = 0x0001;
                 if ui.buttons.get() & 1 != 0 && (wparam.0 & MK_LBUTTON) == 0 {
                     // Self-heal a missed WM_LBUTTONUP so the Mac never gets stuck dragging.
                     ui.button(0, false, lparam);
                 }
-                if let Some(i) = ui.input() {
-                    let (x, y) = ui.map(lo(lparam), hi(lparam));
-                    if ui.last_mouse.get() != Some((x, y)) {
-                        ui.last_mouse.set(Some((x, y)));
-                        i.mouse_move(x, y);
-                    }
-                }
+                let (nx, ny) = ui.map(x, y);
+                ui.send_mouse_move(nx, ny);
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let (x, y) = (lo(lparam), hi(lparam));
+            if msg == WM_LBUTTONDOWN {
+                if let Some(mm) = ui.minimap_hit(x, y) {
+                    ui.minimap_drag.set(true);
+                    SetCapture(hwnd);
+                    let mut vp = ui.viewport.get();
+                    vp.pan_from_minimap(mm, x, y);
+                    ui.apply_viewport(vp);
+                    return LRESULT(0);
+                }
+                if ui.viewport.get().is_zoomed() && !ui.game.get() && (ui.mods.get() & 3 == 3) {
+                    ui.pan_drag.set(Some((x, y)));
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
+            } else if ui.minimap_drag.replace(false) || ui.pan_drag.take().is_some() {
+                if ui.buttons.get() == 0 {
+                    let _ = ReleaseCapture();
+                }
+                return LRESULT(0);
+            }
             ui.button(0, msg == WM_LBUTTONDOWN, lparam);
             LRESULT(0)
         }
@@ -2168,6 +2456,8 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(1)
         }
         WM_CAPTURECHANGED => {
+            ui.minimap_drag.set(false);
+            ui.pan_drag.set(None);
             if ui.buttons.get() != 0 && HWND(lparam.0 as *mut _) != hwnd {
                 // Capture stolen (e.g. a system dialog): lift buttons at current Mac pointer pos.
                 if let Some(i) = ui.input() {
@@ -2183,7 +2473,11 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                SetCursor(ui.current_cursor());
+                let mut pt = POINT::default();
+                let over_mm = GetCursorPos(&mut pt).is_ok()
+                    && ScreenToClient(hwnd, &mut pt).as_bool()
+                    && ui.minimap_hit(pt.x, pt.y).is_some();
+                SetCursor(if over_mm { ui.arrow } else { ui.current_cursor() });
                 LRESULT(1)
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2358,11 +2652,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             ui.on_raw_input(lparam);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        // The wheel goes to the focus window (this one): forward it when over the video.
+        // The wheel goes to the focus window (this one): forward it when over the video,
+        // or zoom locally when Ctrl+Alt are held.
         WM_MOUSEWHEEL => {
             if ui.cursor_inside() {
-                if let Some(i) = ui.input() {
-                    let d = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                let hm = HOOK_MODS.load(Relaxed);
+                let d = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                if !ui.game.get() && (hm & 0b000011 != 0) && (hm & 0b001100 != 0) {
+                    let mut pt = POINT::default();
+                    let focus = if GetCursorPos(&mut pt).is_ok() && ScreenToClient(ui.video_wnd, &mut pt).as_bool() {
+                        Some((pt.x, pt.y))
+                    } else {
+                        None
+                    };
+                    if d != 0 {
+                        ui.zoom_step(if d > 0 { 1.15 } else { 1.0 / 1.15 }, focus);
+                    }
+                } else if let Some(i) = ui.input() {
                     i.scroll(0, d, d % 120 != 0);
                 }
             }
@@ -2411,6 +2717,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = KillTimer(hwnd, TIMER_CLIP_RETRY);
                 ui.on_clipboard_update();
                 ui.sync_local_files_if_needed();
+            } else if wparam.0 == TIMER_MOUSE_FLUSH {
+                ui.flush_pending_mouse();
+            } else if wparam.0 == TIMER_HOST_CLIP_RETRY {
+                let _ = KillTimer(hwnd, TIMER_HOST_CLIP_RETRY);
+                if let Some((gen, item, attempts)) = ui.pending_host_clip.borrow_mut().take() {
+                    ui.apply_host_clip(gen, item, attempts);
+                }
             } else if wparam.0 == 3 {
                 let _ = KillTimer(hwnd, 3);
                 ui.send_viewport();
