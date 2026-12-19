@@ -1,4 +1,4 @@
-//! Tray (Windows) / menu bar (macOS) icon: open the window, toggle hosting, copy address and
+//! Tray (Windows) icon: open the window, toggle hosting, copy address and
 //! password, end the current session, quit; and download a newer version when there is one.
 
 use crate::state::{AppState, Msg, TrayCmd};
@@ -7,10 +7,6 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 fn icon(badge: bool) -> Option<Icon> {
-    // macOS menu bar: a monochrome template image (tinted by the system), 2x for Retina.
-    #[cfg(target_os = "macos")]
-    let (size, px) = (36, crate::icon::template_rgba(36, badge));
-    #[cfg(not(target_os = "macos"))]
     let (size, px) = (32, crate::icon::rgba(32, badge));
     Icon::from_rgba(px, size, size).ok()
 }
@@ -38,13 +34,9 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     }
     let builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu.clone()))
-        // macOS: a menu bar item opens its menu on click; Windows: left click opens the window.
-        .with_menu_on_left_click(cfg!(target_os = "macos"))
-        .with_tooltip("uulan");
-    #[cfg(target_os = "macos")]
-    let builder = builder.with_icon_templated(icon(false).expect("tray icon"));
-    #[cfg(not(target_os = "macos"))]
-    let builder = builder.with_icon(icon(false).expect("tray icon"));
+        .with_menu_on_left_click(false)
+        .with_tooltip("uulan")
+        .with_icon(icon(false).expect("tray icon"));
     let tray = match builder.build() {
         Ok(t) => t,
         Err(e) => {
@@ -121,9 +113,6 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
         let _ = tray.set_tooltip(Some(tip));
         if controlled != badge {
             badge = controlled;
-            #[cfg(target_os = "macos")]
-            let _ = tray.set_icon_templated(icon(badge));
-            #[cfg(not(target_os = "macos"))]
             let _ = tray.set_icon(icon(badge));
         }
     })

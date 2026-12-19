@@ -1,7 +1,6 @@
 //! The app / tray icon, drawn in code: a blue rounded square with a white monitor.
 
 /// RGBA pixels, `size`×`size`. `badge`: a green dot in the corner (being controlled).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn rgba(size: u32, badge: bool) -> Vec<u8> {
     let s = size as f32;
     let mut px = vec![0u8; (size * size * 4) as usize];
@@ -55,45 +54,6 @@ pub fn rgba(size: u32, badge: bool) -> Vec<u8> {
             px[o] = c[0].round() as u8;
             px[o + 1] = c[1].round() as u8;
             px[o + 2] = c[2].round() as u8;
-            px[o + 3] = (a * 255.0).round() as u8;
-        }
-    }
-    px
-}
-
-/// macOS menu bar icon: a black monitor on transparent (the system tints template images);
-/// while being controlled the screen is filled in.
-#[cfg(target_os = "macos")]
-pub fn template_rgba(size: u32, filled: bool) -> Vec<u8> {
-    let s = size as f32;
-    let mut px = vec![0u8; (size * size * 4) as usize];
-    let rrect = |x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> f32 {
-        let mut hit = 0;
-        for sy in 0..4 {
-            for sx in 0..4 {
-                let (px, py) = (x + (sx as f32 + 0.5) / 4.0, y + (sy as f32 + 0.5) / 4.0);
-                if px < x0 || px > x1 || py < y0 || py > y1 {
-                    continue;
-                }
-                let cx = px.clamp(x0 + r, x1 - r);
-                let cy = py.clamp(y0 + r, y1 - r);
-                if (px - cx).powi(2) + (py - cy).powi(2) <= r * r {
-                    hit += 1;
-                }
-            }
-        }
-        hit as f32 / 16.0
-    };
-    for y in 0..size {
-        for x in 0..size {
-            let (fx, fy) = (x as f32, y as f32);
-            let outer = rrect(fx, fy, s * 0.06, s * 0.14, s * 0.94, s * 0.72, s * 0.08);
-            let inner = rrect(fx, fy, s * 0.14, s * 0.22, s * 0.86, s * 0.64, s * 0.03);
-            let stand = rrect(fx, fy, s * 0.44, s * 0.72, s * 0.56, s * 0.82, 0.0);
-            let base = rrect(fx, fy, s * 0.28, s * 0.80, s * 0.72, s * 0.88, s * 0.03);
-            let screen = if filled { outer } else { (outer - inner).max(0.0) };
-            let a = (screen + stand + base).min(1.0);
-            let o = ((y * size + x) * 4) as usize;
             px[o + 3] = (a * 255.0).round() as u8;
         }
     }

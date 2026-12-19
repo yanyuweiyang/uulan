@@ -24,7 +24,7 @@ short = sha[:7]
 commit_md = f"[`{short}`](https://github.com/{repo}/commit/{sha})"
 
 labels = {
-    "desktop": ("桌面端 (macOS / Windows)", "`uulan-macos-arm64-nightly.pkg`、`uulan-windows-x64-nightly-setup.exe`"),
+    "desktop": ("桌面端 (Windows)", "`uulan-windows-x64-nightly-setup.exe`"),
     "android": ("Android", "`uulan-android-nightly.apk`"),
     "ios": ("iOS (未签名 IPA)", "`uulan-ios-nightly-unsigned.ipa`"),
 }

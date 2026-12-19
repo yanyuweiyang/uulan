@@ -672,7 +672,7 @@ impl AppState {
             return;
         };
         if password.is_empty() {
-            self.set_message(true, "请输入密码（被控端的「本机」页或菜单栏 / 托盘图标里可以看到）");
+            self.set_message(true, "请输入密码（被控端的「本机」页或托盘图标里可以看到）");
             return;
         }
         let native = self.native_size(Some(&(addr.clone(), port)));
@@ -711,7 +711,7 @@ impl AppState {
     pub fn build_connect_request(&self, target: &str, password: &str) -> Result<SessionRequest, &'static str> {
         let (addr, port) = parse_target(target).ok_or("请输入被控端的 IP 地址，或在上方选择设备")?;
         if password.is_empty() {
-            return Err("请输入密码（被控端的「本机」页或菜单栏 / 托盘图标里可以看到）");
+            return Err("请输入密码（被控端的「本机」页或托盘图标里可以看到）");
         }
         let native = self.native_size(Some(&(addr.clone(), port)));
         let host_os = self.found_for(&addr, port).map(|f| f.os);
@@ -991,16 +991,6 @@ impl AppState {
             }
         })
         .detach();
-    }
-
-    /// macOS: quits and starts uulan again. Screen Recording only applies to a newly started
-    /// process, so this is the last step after allowing it.
-    #[cfg(target_os = "macos")]
-    pub fn relaunch(&mut self, cx: &mut Context<Self>) {
-        match crate::mac::spawn_relaunch() {
-            Ok(()) => self.quit(cx),
-            Err(e) => self.set_message(true, format!("无法重新打开 uulan：{e}")),
-        }
     }
 
     fn host_start(&mut self, cx: &mut Context<Self>) {

@@ -16,15 +16,6 @@ pub enum Viewer {
     Mac,
 }
 
-impl Viewer {
-    fn os(self) -> u8 {
-        match self {
-            Viewer::Windows => OS_WINDOWS,
-            Viewer::Mac => OS_MAC,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cmd {
     /// Index into the host's display list.
@@ -38,9 +29,6 @@ pub enum Cmd {
     Audio,
     Clipboard,
     CursorInVideo,
-    /// HEVC region updates on / off.
-    Regions,
-    SwapCtrlCmd,
     Vsync,
     Stats,
     Toolbar,
@@ -106,7 +94,6 @@ impl Cmd {
             Cmd::Audio => 1502,
             Cmd::Clipboard => 1503,
             Cmd::CursorInVideo => 1504,
-            Cmd::SwapCtrlCmd => 1505,
             Cmd::Vsync => 1506,
             Cmd::Stats => 1507,
             Cmd::Toolbar => 1508,
@@ -121,7 +108,6 @@ impl Cmd {
             Cmd::SuperScreen(k) => ID_SUPER_SCREEN + k as u32,
             Cmd::PickPrivacyImage => 1517,
             Cmd::ClearPrivacyImage => 1518,
-            Cmd::Regions => 1519,
             Cmd::AllDisplays => 1520,
             Cmd::Sharpen => 1521,
             Cmd::ZoomIn => 1522,
@@ -148,7 +134,6 @@ impl Cmd {
             1502 => Cmd::Audio,
             1503 => Cmd::Clipboard,
             1504 => Cmd::CursorInVideo,
-            1505 => Cmd::SwapCtrlCmd,
             1506 => Cmd::Vsync,
             1507 => Cmd::Stats,
             1508 => Cmd::Toolbar,
@@ -163,7 +148,6 @@ impl Cmd {
             _ if at(ID_SUPER_SCREEN, SUPER_SCREENS.len()).is_some() => Cmd::SuperScreen(at(ID_SUPER_SCREEN, SUPER_SCREENS.len())?),
             1517 => Cmd::PickPrivacyImage,
             1518 => Cmd::ClearPrivacyImage,
-            1519 => Cmd::Regions,
             1520 => Cmd::AllDisplays,
             1521 => Cmd::Sharpen,
             1522 => Cmd::ZoomIn,
@@ -369,20 +353,8 @@ pub struct State<'a> {
 }
 
 impl State<'_> {
-    /// Ctrl⇄Command only means something between a Mac and a Windows machine.
-    fn swap_applies(&self) -> bool {
-        self.stream.is_some_and(|s| s.host_os != self.viewer.os())
-    }
-
-    fn swap_label(&self) -> &'static str {
-        match self.viewer {
-            Viewer::Windows => "Ctrl 与 Command 互换",
-            Viewer::Mac => "⌘ 与 Control 互换",
-        }
-    }
-
     fn host_os(&self) -> u8 {
-        self.stream.map_or(OS_MAC, |s| s.host_os)
+        self.stream.map_or(OS_WINDOWS, |s| s.host_os)
     }
 
     /// The host has `cap` (before the stream is up: assumed, the menu is rebuilt once it is).
@@ -617,27 +589,12 @@ pub fn codec_name(hevc: bool, chroma_444: bool, regions: bool) -> &'static str {
 }
 
 fn chroma_444_entry(st: &State) -> Entry {
-    // Region updates come as 4:2:0 video whatever the canvas' chroma: any HEVC decoder will do.
-    let regions = st.viewer == Viewer::Windows && st.can(proto::CAP_HEVC_REGIONS);
-    if !st.hevc_444_available && !(regions && st.settings.hevc_regions) {
-        let hint = if regions { "，开启 HEVC 局部更新后可用" } else { "" };
-        let label = format!("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码{hint}）");
-        Entry::cmd(&label, Cmd::Chroma444, false).disabled()
+    if !st.hevc_444_available {
+        Entry::cmd("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）", Cmd::Chroma444, false).disabled()
     } else if st.settings.codec == CodecPref::H264 {
         Entry::cmd("4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）", Cmd::Chroma444, false).disabled()
     } else {
         Entry::cmd("4:4:4 清晰文字（办公/代码）", Cmd::Chroma444, st.settings.chroma_444)
-    }
-}
-
-fn regions_entry(st: &State) -> Entry {
-    const NAME: &str = "HEVC 局部更新（4K 高帧率）";
-    if !st.can(proto::CAP_HEVC_REGIONS) {
-        Entry::cmd(&format!("{NAME}（需要新版 Mac 被控端）"), Cmd::Regions, false).disabled()
-    } else if st.settings.codec == CodecPref::H264 {
-        Entry::cmd(&format!("{NAME}（仅 H.265）"), Cmd::Regions, false).disabled()
-    } else {
-        Entry::cmd(NAME, Cmd::Regions, st.settings.hevc_regions)
     }
 }
 
@@ -650,9 +607,6 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             stream_items(st, &mut out);
             out.push(Entry::Separator);
             out.push(chroma_444_entry(st));
-            if v == Viewer::Windows {
-                out.push(regions_entry(st));
-            }
             out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if v == Viewer::Windows {
                 out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
@@ -672,22 +626,11 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
         MenuKind::Files => out = file_items(st),
         MenuKind::Keys => {
             combo_items(st, &mut out);
-            if st.swap_applies() {
-                out.push(Entry::Separator);
-                out.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
-            }
         }
         MenuKind::Full => {
             // Short names, hotkey text only for 全屏 (the rest are in 更多 or in the spec), so the
             // menu stays narrow; the connection details are in 更多.
             stream_items(st, &mut out);
-            // In fullscreen this is the only menu: the switch is under 画质, where the toolbar's
-            // menu of that name has it.
-            if v == Viewer::Windows {
-                if let Some(Entry::Sub { items, .. }) = out.iter_mut().find(|e| matches!(e, Entry::Sub { icon: Some(Icon::Quality), .. })) {
-                    items.extend([Entry::Separator, regions_entry(st)]);
-                }
-            }
             out.push(Entry::Separator);
             out.push(Entry::cmd("声音", Cmd::Audio, s.audio).with_icon(Icon::Audio));
             out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard).with_icon(Icon::Clipboard));
@@ -751,9 +694,6 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             more.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(st));
             more.push(chroma_444_entry(st));
             more.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
-            if st.swap_applies() {
-                more.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
-            }
             if v == Viewer::Windows {
                 more.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
                 more.push(Entry::cmd("画面锐化（非整数缩放）", Cmd::Sharpen, s.sharpen));
@@ -955,14 +895,6 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
             s.chroma_444 = !s.chroma_444;
             true
         }
-        Cmd::Regions => {
-            s.hevc_regions = !s.hevc_regions;
-            true
-        }
-        Cmd::SwapCtrlCmd => {
-            s.swap_ctrl_cmd = !s.swap_ctrl_cmd;
-            false
-        }
         Cmd::Vsync => {
             s.vsync = !s.vsync;
             false
@@ -1067,7 +999,7 @@ pub fn ui_json(st: &State) -> Value {
         "show_stats": s.show_stats,
         "show_toolbar": s.show_toolbar,
         "edge_pos": s.edge_pos,
-        "swap_ctrl_cmd": s.swap_ctrl_cmd && st.swap_applies(),
+        "swap_ctrl_cmd": false,
     })
 }
 
@@ -1200,21 +1132,6 @@ mod tests {
                 assert!(missing.is_empty(), "{v:?}: {missing:?}");
             }
         }
-        // 局部更新 is once in the full menu, under 画质 (where one looks for it).
-        let st = stream(OS_MAC, 1);
-        for (v, n) in [(Viewer::Mac, 0), (Viewer::Windows, 1)] {
-            let full = menu(MenuKind::Full, &state(v, &s, Some(&st)));
-            let count = |m: &[Entry]| {
-                let mut all = Vec::new();
-                ids(m, &mut all);
-                all.iter().filter(|&&id| id == Cmd::Regions.id()).count()
-            };
-            let quality = full.iter().find_map(|e| match e {
-                Entry::Sub { label, items, .. } if label == "画质" => Some(items),
-                _ => None,
-            });
-            assert_eq!((count(&full), count(quality.unwrap())), (n, n), "{v:?}");
-        }
     }
 
     #[test]
@@ -1229,9 +1146,6 @@ mod tests {
         assert_eq!(first(keys(Viewer::Windows, &mac)), ("强制退出应用".into(), "Cmd+Option+Esc".into()));
         assert_eq!(first(keys(Viewer::Mac, &mac)), ("强制退出应用".into(), "⌘⌥Esc".into()));
         assert_eq!(first(keys(Viewer::Mac, &win)), ("开始菜单".into(), "Win".into()));
-        // Mac -> Mac: nothing to swap.
-        assert!(!keys(Viewer::Mac, &mac).iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::SwapCtrlCmd), .. })));
-        assert!(keys(Viewer::Windows, &mac).iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::SwapCtrlCmd), .. })));
     }
 
     #[test]
@@ -1257,7 +1171,6 @@ mod tests {
         // One display: no 显示器 submenu; no 垂直同步 on the Mac.
         assert!(!all.contains(&"显示器"));
         assert!(!all.contains(&"垂直同步"));
-        assert!(all.contains(&"⌘ 与 Control 互换"));
         let fs = m.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Fullscreen), .. })).unwrap();
         assert!(matches!(fs, Entry::Item { keys: Some(k), label, .. } if k == "⌃⌥⇧F" && label == "全屏"));
         let two = stream(OS_MAC, 2);
@@ -1336,14 +1249,8 @@ mod tests {
         assert_eq!(apply(Cmd::CursorInVideo, &mut s, false), Some(true));
         assert_eq!(apply(Cmd::Chroma444, &mut s, false), Some(true));
         assert!(s.chroma_444);
-        assert_eq!(apply(Cmd::Regions, &mut s, false), Some(true));
-        assert!(s.chroma_444 && s.hevc_regions);
         assert_eq!(apply(Cmd::Chroma444, &mut s, true), Some(true));
-        assert!(!s.chroma_444 && s.hevc_regions);
-        assert_eq!(apply(Cmd::Chroma444, &mut s, false), Some(true));
-        assert!(s.chroma_444 && s.hevc_regions);
-        assert_eq!(apply(Cmd::Regions, &mut s, false), Some(true));
-        assert!(s.chroma_444 && !s.hevc_regions);
+        assert!(!s.chroma_444);
         assert_eq!(apply(Cmd::Fullscreen, &mut s, false), None);
         assert_eq!(hotkey('o'), Some(Action::OpenMenu));
         assert_eq!(Cmd::Game.hotkey(), Some('G'));
@@ -1365,7 +1272,7 @@ mod tests {
         assert!(j.get("panel").is_none());
         assert_eq!(j["menus"]["files"].as_array().unwrap().len(), file_items(&st).len());
         assert_eq!(j["toolbar"][2]["tool"], "files");
-        assert_eq!(j["combos"].as_array().unwrap().len(), MAC_COMBOS.len());
+        assert_eq!(j["combos"].as_array().unwrap().len(), WINDOWS_COMBOS.len());
         assert!(j["displays"].as_array().unwrap().is_empty());
     }
 
@@ -1445,23 +1352,6 @@ mod tests {
             Entry::Item { label, checked: false, enabled: false, .. }
                 if label == "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）"
         ));
-        // Such a GPU can show it with region updates.
-        let mut mac = stream(OS_MAC, 1);
-        for (caps, regions, label) in [
-            (proto::CAP_HEVC_REGIONS, true, "4:4:4 清晰文字（办公/代码）"),
-            (proto::CAP_HEVC_REGIONS, false, "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码，开启 HEVC 局部更新后可用）"),
-            (0, true, "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）"),
-        ] {
-            mac.caps = caps;
-            let s = Settings { hevc_regions: regions, ..s.clone() };
-            let mut st = state(Viewer::Windows, &s, Some(&mac));
-            st.hevc_444_available = false;
-            let q = menu(MenuKind::Quality, &st);
-            let item = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
-            let usable = caps != 0 && regions;
-            assert!(matches!(item, Entry::Item { label: l, checked, enabled, .. }
-                if l == label && *enabled == usable && *checked == usable), "{item:?}");
-        }
         assert_eq!(Cmd::from_id(1515), Some(Cmd::Chroma444));
         assert_eq!(Cmd::Chroma444.id(), 1515);
     }

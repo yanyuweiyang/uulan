@@ -2493,9 +2493,6 @@ pub fn browse_dir(path: &str, hidden: bool, browse: &Browse) -> Result<DirList, 
     }
     let shown = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
     let rd = fs::read_dir(&dir).map_err(|e| match e.kind() {
-        io::ErrorKind::PermissionDenied if cfg!(target_os = "macos") => {
-            format!("对方 Mac 不让 uulan 打开「{shown}」：在那台 Mac 上弹出的提示里点「允许」，或到「系统设置 › 隐私与安全性」里给 uulan 访问权限")
-        }
         io::ErrorKind::PermissionDenied => format!("没有权限打开「{shown}」"),
         io::ErrorKind::NotFound => format!("「{shown}」不存在（可能已被移动或删除）"),
         _ => format!("无法打开「{shown}」：{}", io_why(&e)),

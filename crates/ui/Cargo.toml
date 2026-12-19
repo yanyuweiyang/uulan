@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/jizizr/uulan"
 publish = false
-description = "uulan main window, settings and tray (GPUI), shared by macOS and Windows"
+description = "uulan main window, settings and tray (GPUI) for Windows"
 
 [dependencies]
 uulan-core = { path = "../core" }
@@ -17,7 +17,7 @@ flate2 = "1"
 futures = "0.3"
 gpui-kit = "=0.12.0"
 
-[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+[target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.28", default-features = false }
 
 # The privacy screen's picture (picture.rs); GPUI already builds these formats.
@@ -27,17 +27,10 @@ default-features = false
 features = ["png", "jpeg", "bmp", "gif", "tiff"]
 
 [features]
-# Offscreen screenshots of the UI (macOS Metal) for development: `cargo run -p uulan-ui --features preview --bin ui-preview`.
+# Offscreen screenshots of the UI for development: `cargo run -p uulan-ui --features preview --bin ui-preview`.
 preview = ["gpui-kit/test-support"]
-# The macOS app icon as PNGs: `cargo run --release -p uulan-ui --features icon-export --bin app-icon -- DIR.iconset`.
-icon-export = []
 
 [[bin]]
 name = "ui-preview"
 path = "src/bin/ui_preview.rs"
 required-features = ["preview"]
-
-[[bin]]
-name = "app-icon"
-path = "src/bin/app_icon.rs"
-required-features = ["icon-export"]

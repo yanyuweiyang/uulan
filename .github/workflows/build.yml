@@ -1,6 +1,6 @@
 name: build
 
-# The desktop apps (Mac, Windows), released with v* tags. The phone apps have workflows and tags
+# The desktop app (Windows), released with v* tags. The phone apps have workflows and tags
 # of their own (android.yml, ios.yml): changes only to them don't run this one (path filters
 # don't apply to tags).
 on:
@@ -34,83 +34,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  macos:
-    name: macOS app + tests
-    runs-on: xcode-27
-    steps:
-      - uses: actions/checkout@v4
-
-      # Same Xcode as the Mac it's developed on, so code that builds there builds here
-      # (the image's default is older and lacks newer Swift syntax).
-      - name: Xcode 27.2
-        run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app
-          xcodebuild -version
-          swift --version
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-xcode27.2
-
-      # GPUI compiles its Metal shaders at build time; newer Xcode ships the Metal compiler separately.
-      - name: Metal toolchain
-        run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
-
-      - name: Nightly build version
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
-        run: echo "UULAN_NIGHTLY_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
-
-      - name: Test
-        run: cargo test --workspace --release
-
-      # Signed with uulan's own certificate (self-signed; the repository secrets hold it). macOS
-      # gives Screen Recording / Accessibility to the signature, so with the same certificate an
-      # update keeps them. Without the secrets (a fork) the app is ad-hoc signed and every update
-      # has to be allowed again: a tagged release fails instead.
-      - name: Signing certificate
-        env:
-          P12: ${{ secrets.MACOS_SIGN_P12 }}
-          P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
-        run: |
-          if [ -z "$P12" ]; then
-            if [ "$GITHUB_REF_TYPE" = tag ]; then
-              echo "::error::no MACOS_SIGN_P12 secret: a release must be signed with the uulan certificate"
-              exit 1
-            fi
-            echo "::warning::no MACOS_SIGN_P12 secret: the app is ad-hoc signed"
-            exit 0
-          fi
-          kc="$RUNNER_TEMP/uulan-signing.keychain-db"
-          kpw=$(openssl rand -hex 16)
-          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/uulan-signing.p12"
-          security create-keychain -p "$kpw" "$kc"
-          security set-keychain-settings "$kc"
-          security unlock-keychain -p "$kpw" "$kc"
-          security import "$RUNNER_TEMP/uulan-signing.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
-          rm "$RUNNER_TEMP/uulan-signing.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kpw" "$kc" >/dev/null
-          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
-          id=$(security find-identity -p codesigning "$kc" | awk '/"uulan Release Signing"/ {print $2; exit}')
-          test -n "$id"
-          echo "UULAN_SIGN_ID=$id" >> "$GITHUB_ENV"
-
-      - name: Package
-        run: |
-          tools/package-mac.sh
-          codesign -d -r- dist/uulan.app
-
-      # The installer package (install and update: quits the running app, preserves TCC grants
-      # across matching signatures, starts it again).
-      - name: Installer package
-        run: tools/package-mac-pkg.sh uulan-macos-arm64.pkg
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: uulan-macos-arm64
-          path: uulan-macos-arm64.pkg
-          if-no-files-found: error
-
   windows:
     name: Windows exe + setup + tests
     runs-on: windows-latest
@@ -147,7 +70,7 @@ jobs:
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows]
+    needs: [windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -179,7 +102,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd assets
-          files="uulan-macos-arm64.pkg uulan-windows-x64-setup.exe"
+          files="uulan-windows-x64-setup.exe"
           sha256sum $files > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
             --latest --notes-file ../notes.md $files SHA256SUMS
@@ -187,7 +110,7 @@ jobs:
   nightly:
     name: Nightly pre-release (desktop)
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
-    needs: [macos, windows]
+    needs: [windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -203,8 +126,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mv assets/uulan-macos-arm64.pkg assets/uulan-macos-arm64-nightly.pkg
           mv assets/uulan-windows-x64-setup.exe assets/uulan-windows-x64-nightly-setup.exe
           bash tools/publish-nightly.sh desktop \
-            assets/uulan-macos-arm64-nightly.pkg \
             assets/uulan-windows-x64-nightly-setup.exe

@@ -700,11 +700,6 @@ impl Ui {
                 }
             });
         }
-        // Ctrl<->Command only applies to a Mac host.
-        input.swap_ctrl_cmd.store(
-            self.req.borrow().settings.swap_ctrl_cmd && info.host_os == crate::proto::OS_MAC,
-            Relaxed,
-        );
         let _ = self.streams.send(Stream {
             frames,
             video: (info.width, info.height),
@@ -2020,14 +2015,6 @@ impl Ui {
                 match cmd {
                     Cmd::Resolution(_) => r.size_override = None,
                     Cmd::Quality(_) => r.bitrate_override = None,
-                    Cmd::SwapCtrlCmd => {
-                        if let Some(c) = self.conn.borrow().as_ref() {
-                            c.input.release_all();
-                            c.input
-                                .swap_ctrl_cmd
-                                .store(r.settings.swap_ctrl_cmd && c.info.host_os == crate::proto::OS_MAC, Relaxed);
-                        }
-                    }
                     Cmd::Vsync => self.shared.vsync.store(r.settings.vsync, Relaxed),
                     Cmd::Sharpen => {
                         self.shared.sharpen.store(r.settings.sharpen, Relaxed);
@@ -2114,7 +2101,7 @@ impl Ui {
                 Err(e) => self.set_notice(&e),
             },
             Cmd::Combo(k) => {
-                let host_os = conn_info.map_or(crate::proto::OS_MAC, |(os, _)| os);
+                let host_os = conn_info.map_or(crate::proto::OS_WINDOWS, |(os, _)| os);
                 if let Some(combo) = session_ui::combos(host_os).get(k) {
                     if let Some(i) = self.input() {
                         i.combo(combo.scancodes);

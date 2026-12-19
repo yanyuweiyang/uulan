@@ -1,5 +1,4 @@
 target/
-host/.build/
 dist/
 local/
 .DS_Store

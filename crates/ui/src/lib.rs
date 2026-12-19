@@ -1,15 +1,13 @@
 //! uulan's main window (devices / this computer / settings / about) and tray icon, written
-//! once with GPUI for macOS and Windows. The remote-session window itself stays native per
-//! platform (lowest latency); this crate only starts sessions and the host through [`Platform`].
+//! with GPUI for Windows. The remote-session window itself stays native (lowest latency);
+//! this crate only starts sessions and the host through [`Platform`].
 
 mod icon;
 mod logs;
-#[cfg(target_os = "macos")]
-mod mac;
 mod picture;
 mod state;
 mod theme;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 mod tray;
 mod update;
 mod view;
@@ -19,10 +17,6 @@ use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The app icon's pixels (RGBA, `size`×`size`), for packaging.
-pub fn app_icon_rgba(size: u32, badge: bool) -> Vec<u8> {
-    icon::rgba(size, badge)
-}
 pub use picture::set_privacy_image_file;
 pub use state::{parse_target, AppState, LogExport, Msg, Page, TrayCmd, UpdateState};
 pub use update::InstallStage;
@@ -37,7 +31,7 @@ pub use view::{apply_theme as view_apply_theme, MainView};
 pub struct Platform {
     /// This computer's name as other devices see it.
     pub device_name: String,
-    /// uulan_core::proto::OS_MAC / OS_WINDOWS.
+    /// uulan_core::proto::OS_WINDOWS.
     pub os: u8,
     /// Whether this machine can decode HEVC (may be slow: called on a background thread).
     pub hevc_available: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -45,9 +39,6 @@ pub struct Platform {
     pub run_session: Arc<dyn Fn(SessionRequest, SessionCtl) -> SessionEnd + Send + Sync>,
     /// Sharing this computer's screen, if supported here.
     pub host: Option<Arc<dyn HostBackend>>,
-    /// In-session commands from the app menu (macOS): "fullscreen", "swap", "stats", "refresh",
-    /// "minimize", "close". None where the session window has its own menu (Windows).
-    pub session_command: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// For 关于 → 导出日志 (called on a background thread).
     pub diagnostics: Arc<dyn Fn() -> Diagnostics + Send + Sync>,
 }
@@ -59,18 +50,17 @@ pub struct Diagnostics {
     pub log_dirs: Vec<(&'static str, PathBuf)>,
     /// This machine for the report: OS version, graphics adapters, video encoders.
     pub system: String,
-    /// Where the zip goes (Windows: the Desktop; macOS: Downloads). None: the temp folder.
+    /// Where the zip goes (Windows: the Desktop). None: the temp folder.
     pub save_dir: Option<PathBuf>,
 }
 
-/// A system permission the host needs (macOS: Screen Recording, Accessibility).
+/// A system permission or optional service the host can use.
 #[derive(Clone, Debug)]
 pub struct Permission {
     pub name: &'static str,
     pub granted: bool,
-    /// Hosting doesn't work without it (macOS: Screen Recording, Accessibility). When one is
-    /// missing with 允许被控 on, the app opens on 本机 to ask for it, even in the menu bar.
-    /// Windows' system service is optional (only for the lock screen and UAC prompts).
+    /// Hosting doesn't work without it. When one is missing with 允许被控 on, the app opens on 本机
+    /// to ask for it. Windows' system service is optional (only for the lock screen and UAC prompts).
     pub required: bool,
     /// Shown while not granted: what doesn't work without it.
     pub hint: &'static str,
@@ -110,13 +100,13 @@ pub trait HostBackend: Send + Sync {
     }
     /// Opens the system settings page for `permissions()[index]` (or does what its action says).
     fn open_permission_settings(&self, _index: usize) {}
-    /// 开机启动: whether uulan starts in the tray / menu bar when the user signs in. None: not
+    /// 开机启动: whether uulan starts in the tray when the user signs in. None: not
     /// offered here.
     fn autostart(&self) -> Option<bool> {
         None
     }
     /// Turns 开机启动 on or off, from a background thread: it may wait for the user to approve
-    /// (UAC, System Settings). Err: what to tell the user.
+    /// (UAC). Err: what to tell the user.
     fn set_autostart(&self, _on: bool) -> Result<(), String> {
         Err("这里不支持开机启动".into())
     }
@@ -127,7 +117,7 @@ pub trait HostBackend: Send + Sync {
 pub struct Launch {
     /// Connect right away (command line `uulan <host>`).
     pub connect: Option<SessionRequest>,
-    /// Start in the tray / menu bar without opening the main window.
+    /// Start in the tray without opening the main window.
     pub background: bool,
     /// Called once the app runs, with a way to reach it from other threads (Windows: a later
     /// launch's command line, win/instance.rs).
@@ -162,12 +152,6 @@ pub fn run(platform: Platform, mut launch: Launch) {
     // 托盘」 off). GPUI's default on Windows quits once the last window is closed, which ended the app
     // (and the host in it) even with that setting on, and left no tray icon to reopen it from.
     let app = gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::Explicit);
-    // macOS: clicking the Dock icon (or launching again) brings the main window back.
-    app.on_reopen(|cx| {
-        if let Some(state) = cx.try_global::<StateGlobal>().map(|g| g.0.clone()) {
-            view::open_main_window(&state, cx);
-        }
-    });
     app.run(move |cx| {
         gpui_kit::init(cx);
         theme::init(cx);
@@ -176,24 +160,14 @@ pub fn run(platform: Platform, mut launch: Launch) {
         let state = cx.new(|cx| AppState::new(platform, cx));
         let appearance = state.read(cx).cfg.ui.appearance;
         theme::apply(appearance, cx);
-        cx.set_global(StateGlobal(state.clone()));
         state.update(cx, |s, cx| s.startup(launch, cx));
-        #[cfg(target_os = "macos")]
-        mac::install(&state, cx);
-        // Also when started in the menu bar (login, after an update) if 允许被控 lacks a
-        // permission: nobody can control this computer until it is allowed.
         if !background || state.read(cx).permission_needed() {
             view::open_main_window(&state, cx);
         }
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(windows)]
         tray::install(&state, cx);
         if let Some(f) = on_ready {
             f(state.read(cx).sender());
         }
     });
 }
-
-/// The app state, for callbacks that only get `&mut App` (Dock reopen, app menu).
-struct StateGlobal(Entity<AppState>);
-
-impl Global for StateGlobal {}

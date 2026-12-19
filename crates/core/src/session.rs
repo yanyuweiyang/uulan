@@ -39,7 +39,7 @@ pub fn input_blocked_notice(app: &str) -> String {
 
 /// HelloAck status 3 from a host too old to say why (newer hosts send the reason after the status).
 pub const OLD_HOST_START_FAILED: &str = "被控端没能开始抓屏和编码。它的 uulan 版本较旧，没有说明原因；\
-     常见原因：Mac 没给 uulan「屏幕录制」权限，或显示器在睡眠；Windows 电脑没有可用的显卡硬件编码器（没装显卡驱动、虚拟机）。\
+     常见原因：显示器在睡眠，或电脑没有可用的显卡硬件编码器（没装显卡驱动、虚拟机）。\
      把被控端更新到最新版，就能在这里看到具体原因";
 
 /// A refused HelloAck in words: the host's own reason when it sent one (after the status byte),
@@ -50,7 +50,7 @@ pub fn hello_refused(status: u8, reason: &[u8]) -> String {
         return reason;
     }
     match status {
-        1 => "密码不对：请输入对方 uulan「本机」页（或菜单栏 / 托盘图标）里显示的密码".into(),
+        1 => "密码不对：请输入对方 uulan「本机」页（或托盘图标）里显示的密码".into(),
         2 => "两边的 uulan 版本不一致，连不上：请把两台设备上的 uulan 都更新到最新版".into(),
         4 => SECURE_DESKTOP_NOTICE.into(),
         _ => OLD_HOST_START_FAILED.into(),
@@ -60,9 +60,9 @@ pub fn hello_refused(status: u8, reason: &[u8]) -> String {
 /// The TCP connect to `addr` failed.
 pub fn connect_failed(addr: std::net::SocketAddr, e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
-    // macOS / iOS: without the 本地网络 (Local Network) permission, connecting to a LAN address
+    // iOS: without the 本地网络 (Local Network) permission, connecting to a LAN address
     // fails as if the host were unreachable.
-    let local_network = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    let local_network = if cfg!(target_os = "ios") {
         "；这台设备是苹果系统的话，还要在 系统设置 › 隐私与安全性 › 本地网络 里允许 uulan"
     } else {
         ""

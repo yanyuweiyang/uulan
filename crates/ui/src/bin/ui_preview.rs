@@ -1,4 +1,4 @@
-//! Renders every page of the main window offscreen (macOS Metal) and saves PNGs, so the UI can
+//! Renders every page of the main window offscreen and saves PNGs, so the UI can
 //! be checked without opening a window:
 //!   cargo run -p uulan-ui --features preview --bin ui-preview -- OUT_DIR
 
@@ -6,7 +6,7 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::*;
 use uulan_core::config::{Appearance, Config, SavedHost};
 use uulan_core::discovery::Found;
-use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
+use uulan_core::proto::{DisplayInfo, OS_WINDOWS};
 use uulan_ui::{AppState, MainView, Page, Platform};
 use std::sync::Arc;
 
@@ -34,7 +34,6 @@ fn main() {
             error: None,
         }),
         host: Some(Arc::new(FakeHost)),
-        session_command: None,
         diagnostics: Arc::new(uulan_ui::Diagnostics::default),
     };
     let mut cfg = Config::default();
@@ -42,11 +41,11 @@ fn main() {
     cfg.hosts.push(SavedHost {
         addr: "192.168.1.20".into(),
         port: 47800,
-        name: "studio-mac".into(),
+        name: "WORKSTATION-1".into(),
         password: "246810".into(),
         display_id: 1,
         last_used: 0,
-        os: Some(OS_MAC),
+        os: Some(OS_WINDOWS),
         mac: None,
         broadcast: None,
     });
@@ -61,14 +60,14 @@ fn main() {
         addr: "192.168.1.20".parse().unwrap(),
         port: 47800,
         version: 2,
-        name: "studio-mac".into(),
+        name: "WORKSTATION-1".into(),
         displays: vec![
             DisplayInfo { id: 1, width: 3840, height: 2160, main: true, name: "LG UltraFine".into() },
             DisplayInfo { id: 2, width: 2560, height: 1440, main: false, name: "DELL U2720Q".into() },
         ],
         via: "有线",
         mac_via: "有线",
-        os: OS_MAC,
+        os: OS_WINDOWS,
         mac: None,
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
@@ -277,25 +276,6 @@ impl uulan_ui::HostBackend for FakeHost {
                 }),
             }];
         }
-        vec![
-            uulan_ui::Permission {
-                name: "屏幕录制",
-                granted: true,
-                required: true,
-                hint: "未允许：对方看不到这台 Mac 的画面",
-                action: "打开系统设置",
-                done: "已允许",
-                warning: None,
-            },
-            uulan_ui::Permission {
-                name: "辅助功能",
-                granted: false,
-                required: true,
-                hint: "未允许：对方的键盘和鼠标操作无效",
-                action: "打开系统设置",
-                done: "已允许",
-                warning: None,
-            },
-        ]
+        Vec::new()
     }
 }

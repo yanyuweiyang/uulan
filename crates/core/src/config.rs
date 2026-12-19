@@ -334,14 +334,14 @@ pub struct Settings {
     pub custom_mbps: u32,
     pub codec: CodecPref,
     pub chroma_444: bool,
-    /// HEVC region updates (HEVC 局部更新): a Windows viewer of a Mac host gets only the changed
-    /// parts of the screen. HEVC, also with 4:4:4. Saved under a new name since it is on by
-    /// default: every config saved before has `hevc_regions` off.
-    #[serde(rename = "regions")]
+    /// Kept for old settings.json compatibility; always off.
+    #[serde(rename = "regions", default)]
     pub hevc_regions: bool,
     pub audio: bool,
     pub clipboard: bool,
     pub cursor_in_video: bool,
+    /// Kept for old settings.json compatibility; always off.
+    #[serde(default)]
     pub swap_ctrl_cmd: bool,
     pub fullscreen: bool,
     pub vsync: bool,
@@ -365,11 +365,11 @@ impl Default for Settings {
             custom_mbps: 80,
             codec: CodecPref::Auto,
             chroma_444: false,
-            hevc_regions: true,
+            hevc_regions: false,
             audio: true,
             clipboard: true,
             cursor_in_video: false,
-            swap_ctrl_cmd: true,
+            swap_ctrl_cmd: false,
             fullscreen: false,
             vsync: false,
             sharpen: false,
@@ -404,16 +404,13 @@ impl Settings {
         }
     }
 
-    /// Region updates asked for: only the Windows viewer composes them.
     pub fn regions(&self) -> bool {
-        self.hevc_regions && cfg!(windows) && self.codec != CodecPref::H264
+        false
     }
 
-    /// These settings as a host running `os` takes them (None: not known): only a Mac sends region
-    /// updates, a Windows host none (its viewer needn't pick HEVC for them).
-    pub fn for_host(&self, os: Option<u8>) -> Settings {
+    pub fn for_host(&self, _os: Option<u8>) -> Settings {
         let mut s = self.clone();
-        s.hevc_regions &= os != Some(crate::proto::OS_WINDOWS);
+        s.hevc_regions = false;
         s
     }
 
@@ -662,15 +659,13 @@ pub fn set_privacy_image(src: Option<&std::path::Path>) -> Result<(), String> {
     set_privacy_image_bytes(Some(&bytes))
 }
 
-/// Windows: %APPDATA%\uulan; macOS: ~/Library/Application Support/uulan; else ~/.config/uulan.
+/// Windows: %APPDATA%\uulan; else ~/.config/uulan.
 pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = CONFIG_DIR.get().and_then(|m| m.lock().unwrap().clone()) {
         return Some(dir);
     }
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
     } else {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
     }?;
@@ -793,31 +788,30 @@ mod tests {
         s.codec = CodecPref::Auto;
         let p_no_hevc = s.to_params("123456", 0, Some((1920, 1080)), false);
         assert!(!p_no_hevc.hevc && !p_no_hevc.chroma_444);
-        // to_params forwards chroma_444 when HEVC is used.
+        // to_params forwards chroma_444 when HEVC is used, and keeps regions off.
         let p = s.to_params("123456", 0, Some((1920, 1080)), true);
-        assert!(p.chroma_444 && p.hevc);
-        s.hevc_regions = true;
-        let p = s.to_params("", 0, Some((1920, 1080)), true);
-        assert!(p.chroma_444 && p.hevc);
-        assert_eq!(p.regions, cfg!(windows));
+        assert!(p.chroma_444 && p.hevc && !p.regions);
     }
 
     #[test]
-    fn region_updates_are_on_by_default_toward_a_mac() {
-        // Saved before under the old name, off: on now.
-        let cfg: Config = serde_json::from_str(r#"{"settings":{"hevc_regions":false}}"#).unwrap();
-        assert!(cfg.settings.hevc_regions);
-        let cfg: Config = serde_json::from_str(r#"{"settings":{"regions":false}}"#).unwrap();
+    fn region_updates_and_swap_ctrl_cmd_default_off() {
+        // Old settings.json fields still deserialize cleanly.
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"hevc_regions":false,"swap_ctrl_cmd":true}}"#).unwrap();
         assert!(!cfg.settings.hevc_regions);
+        assert!(cfg.settings.swap_ctrl_cmd);
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"regions":true}}"#).unwrap();
+        assert!(cfg.settings.hevc_regions);
+        assert!(!cfg.settings.regions());
+        assert!(!cfg.settings.for_host(None).hevc_regions);
+
         let s = Settings::default();
-        for os in [None, Some(crate::proto::OS_MAC)] {
-            assert_eq!(s.for_host(os).regions(), cfg!(windows));
-            assert_eq!(s.for_host(os).use_hevc((1920, 1080), true), cfg!(windows));
+        assert!(!s.hevc_regions && !s.swap_ctrl_cmd);
+        for os in [None, Some(crate::proto::OS_MAC), Some(crate::proto::OS_WINDOWS)] {
+            let fh = s.for_host(os);
+            assert!(!fh.hevc_regions && !fh.regions());
+            assert!(!fh.use_hevc((1920, 1080), true));
+            assert!(fh.use_hevc((3840, 2160), true));
         }
-        // A Windows host sends none: a small screen stays H.264.
-        let windows = s.for_host(Some(crate::proto::OS_WINDOWS));
-        assert!(!windows.regions() && !windows.use_hevc((1920, 1080), true));
-        assert!(windows.use_hevc((3840, 2160), true));
     }
 
     #[test]

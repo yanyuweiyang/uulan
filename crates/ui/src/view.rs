@@ -18,7 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use uulan_core::config::{Appearance, CodecPref, HotkeyConfig, HotkeyMods, Quality, Resolution, FPS_CHOICES};
 use uulan_core::discovery::Found;
-use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
+use uulan_core::proto::{DisplayInfo, OS_WINDOWS};
 
 type Choices = Vec<SharedString>;
 
@@ -34,12 +34,6 @@ pub fn apply_theme(cx: &mut App) {
 
 pub fn open_main_window(state: &Entity<AppState>, cx: &mut App) {
     // Already open: bring it to the front.
-    #[cfg(target_os = "macos")]
-    {
-        // An app in the menu bar only (Accessory) gets its Dock icon back with the window.
-        cx.set_activation_policy(ActivationPolicy::Regular);
-        cx.activate(true);
-    }
     for w in cx.windows() {
         if let Some(h) = w.downcast::<gpui_kit::base::Root>() {
             let _ = h.update(cx, |_, window, _| window.activate_window());
@@ -122,7 +116,6 @@ fn display_label(d: &DisplayInfo) -> String {
 
 fn os_name(os: Option<u8>) -> &'static str {
     match os {
-        Some(OS_MAC) => "Mac",
         Some(OS_WINDOWS) => "Windows",
         _ => "",
     }
@@ -820,9 +813,6 @@ impl MainView {
         let chroma_444 = hevc && settings.chroma_444;
         let kbps = settings.bitrate_kbps(size);
         let mut hints: Vec<&'static str> = Vec::new();
-        if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc {
-            hints.push("提示：4K 建议用 HEVC。Mac 的 H.264 编码 4K 一帧约 23 ms，HEVC 约 10 ms。");
-        }
         if hevc && hevc_ok == Some(false) {
             hints.push("这台电脑不能解码 HEVC（显卡不支持 HEVC 硬件解码）：请改用 H.264。");
         }
@@ -911,11 +901,7 @@ impl MainView {
             if !st.is_empty() {
                 Some(st)
             } else if r.connected() {
-                Some(if cfg!(target_os = "macos") {
-                    "远程窗口已打开。⌃⌥⇧Q 断开，⌃⌥⇧O 打开菜单。".to_string()
-                } else {
-                    "远程窗口已打开。Ctrl+Alt+Shift+Q 断开，Ctrl+Alt+Shift+O 打开菜单。".to_string()
-                })
+                Some("远程窗口已打开。Ctrl+Alt+Shift+Q 断开，Ctrl+Alt+Shift+O 打开菜单。".to_string())
             } else {
                 None
             }
@@ -1221,7 +1207,7 @@ impl MainView {
     /// 隐私屏 on the 本机 page: the key that takes it away at this computer.
     fn privacy_block(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let hotkey = if cfg!(target_os = "macos") { "⌃⌥P（Control+Option+P）" } else { "Ctrl+Alt+P" };
+        let hotkey = "Ctrl+Alt+P";
         v_flex()
             .gap_2()
             .child(section_with_hint("隐私屏", "对方在控制时可以让这台电脑的屏幕变黑或显示图片", &theme))
@@ -1385,11 +1371,7 @@ impl MainView {
                         .py_3()
                         .gap_1()
                         .child(status_item(theme.warning, "还差系统权限：其他设备现在还控制不了这台电脑".into()))
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(if cfg!(target_os = "macos") {
-                            "点「打开系统设置」，在列表里找到 uulan，把开关打开。打开「屏幕录制」后，要重新打开 uulan 才生效。"
-                        } else {
-                            "点下面的按钮允许。"
-                        })),
+                        .child(div().text_sm().text_color(theme.muted_foreground).child("点下面的按钮允许。")),
                 );
             }
             for (i, p) in perms.iter().enumerate() {
@@ -1411,35 +1393,10 @@ impl MainView {
                 let desc = (!p.granted).then(|| SharedString::from(p.hint));
                 g = g.child(setting_row(p.name, desc, state, i == 0 && !needs_perm && warning.is_none(), &theme));
             }
-            #[cfg(target_os = "macos")]
-            if needs_perm {
-                g = g.child(
-                    h_flex()
-                        .px_4()
-                        .py_3()
-                        .gap_6()
-                        .justify_between()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .child(div().text_sm().text_color(theme.muted_foreground).child("都打开以后："))
-                        .child(
-                            Button::new("perm-relaunch")
-                                .primary()
-                                .small()
-                                .label("重新打开 uulan")
-                                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.relaunch(cx)))),
-                        ),
-                );
-            }
             v_flex()
                 .gap_2()
                 .child(section("系统权限", &theme))
                 .child(g)
-                .when(cfg!(target_os = "macos"), |c| {
-                    c.child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "权限给的是启动 uulan 的程序：从终端启动时是「终端」。改了屏幕录制权限要重新打开 uulan 才生效。",
-                    ))
-                })
                 .when(cfg!(windows), |c| {
                     c.child(div().text_sm().text_color(theme.muted_foreground).child(
                         "系统服务以 SYSTEM 身份在这台电脑上运行被控端，安装时 Windows 会请求管理员授权；装好后 uulan 会自动重启一次。",
@@ -1510,11 +1467,9 @@ impl MainView {
             )
             .child(privacy)
             .children(perm_bottom)
-            .child(div().text_sm().text_color(theme.muted_foreground).child(if cfg!(windows) {
-                "第一次开启时 Windows 防火墙可能会询问是否允许 uulan 访问网络，请勾选「专用网络」并允许。"
-            } else {
-                "对方连不上时，检查 系统设置 › 网络 › 防火墙 是否阻止了传入连接。"
-            }))
+            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                "第一次开启时 Windows 防火墙可能会询问是否允许 uulan 访问网络，请勾选「专用网络」并允许。",
+            ))
             .into_any_element()
     }
 
@@ -1565,27 +1520,13 @@ impl MainView {
         } else {
             "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0"
         };
-        let (swap_title, swap_tip) = if cfg!(target_os = "macos") {
-            ("⌘ 与 Control 互换", "控制 Windows 时，⌘C/V/Z 等快捷键自动变成对方的 Ctrl+C/V/Z")
-        } else {
-            ("Ctrl 与 Command 互换", "控制 Mac 时，Windows 的 Ctrl+C/V/Z 变成 Command+C/V/Z；Win 键变成 Control")
-        };
-        let fullscreen_tip = if cfg!(target_os = "macos") {
-            "连接后直接无边框全屏（⌃⌥⇧F 切换）"
-        } else {
-            "连接后直接无边框全屏（Ctrl+Alt+Shift+F 切换）"
-        };
-        let toolbar_tip = if cfg!(target_os = "macos") {
-            "全屏时屏幕顶部的小按钮，点一下打开菜单（⌃⌥⇧T）"
-        } else {
-            "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）"
-        };
+        let fullscreen_tip = "连接后直接无边框全屏（Ctrl+Alt+Shift+F 切换）";
+        let toolbar_tip = "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）";
         let privacy_img = self.privacy_image_row(false, &theme, cx);
         let save_dir = self.save_dir_row(&theme, cx);
         let autostart = autostart_on.map(|on| {
             let tip = match &autostart_error {
                 Some(e) => e.clone(),
-                None if cfg!(target_os = "macos") => "登录 Mac 后在菜单栏里启动 uulan，不打开主窗口".to_string(),
                 None => "登录 Windows 后在托盘里启动 uulan，不打开主窗口；改动时 Windows 可能请求管理员授权".to_string(),
             };
             setting_row(
@@ -1636,7 +1577,6 @@ impl MainView {
                             false,
                             &theme,
                         ))
-                        .child(toggle("swap", swap_title, swap_tip, st.swap_ctrl_cmd, |c, v| c.settings.swap_ctrl_cmd = v, false, cx))
                         .child(toggle("fullscreen", "全屏启动", fullscreen_tip, st.fullscreen, |c, v| c.settings.fullscreen = v, false, cx))
                         .when(cfg!(windows), |g| {
                             g.child(toggle(
@@ -1780,7 +1720,7 @@ impl MainView {
             let badge = if capturing {
                 "请按键…".to_string()
             } else {
-                hk.format_shortcut(!cfg!(target_os = "macos"), sc).unwrap_or_else(|| "已禁用".into())
+                hk.format_shortcut(true, sc).unwrap_or_else(|| "已禁用".into())
             };
             let btn = Button::new(("hotkey-slot", idx))
                 .label(badge)
@@ -1857,13 +1797,8 @@ impl MainView {
                 div().text_sm().text_color(theme.muted_foreground).child("已禁用").into_any_element()
             } else {
                 let klabel = HotkeyConfig::scancode_label(sc);
-                let caps: Vec<String> = if cfg!(target_os = "macos") {
-                    vec![format!("{}{klabel}", hk.mods.mac_prefix())]
-                } else {
-                    let mut v: Vec<String> = hk.mods.caps().iter().map(|s| (*s).to_string()).collect();
-                    v.push(klabel);
-                    v
-                };
+                let mut caps: Vec<String> = hk.mods.caps().iter().map(|s| (*s).to_string()).collect();
+                caps.push(klabel);
                 h_flex().gap_1().children(caps.into_iter().map(|c| kbd(c, &theme))).into_any_element()
             };
             shortcuts = shortcuts.child(
@@ -1895,7 +1830,7 @@ impl MainView {
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("协议 v{}  ·  {}", uulan_core::proto::VERSION, if cfg!(target_os = "macos") { "macOS" } else { "Windows" })),
+                                .child(format!("协议 v{}  ·  Windows", uulan_core::proto::VERSION)),
                         ),
                 ),
             )
@@ -1931,11 +1866,7 @@ impl MainView {
         let theme = cx.theme().clone();
         let export = self.state.read(cx).log_export.clone();
         let running = matches!(export, LogExport::Running);
-        let hint = if cfg!(target_os = "macos") {
-            "把日志和这台 Mac 的系统信息打包成一个 zip，放进「下载」文件夹。遇到问题时把它发给开发者，里面没有密码。"
-        } else {
-            "把日志和这台电脑的系统、显卡、编码器信息打包成一个 zip，放到桌面。遇到问题时把它发给开发者，里面没有密码。"
-        };
+        let hint = "把日志和这台电脑的系统、显卡、编码器信息打包成一个 zip，放到桌面。遇到问题时把它发给开发者，里面没有密码。";
         let result = match export {
             LogExport::Done(p) => Some((false, format!("已保存：{}", p.display()), Some(p))),
             LogExport::Failed(e) => Some((true, format!("导出失败：{e}"), None)),
@@ -1990,7 +1921,7 @@ impl MainView {
                             d.child(
                                 Button::new("reveal-logs")
                                     .icon(IconName::FolderOpen)
-                                    .label(if cfg!(target_os = "macos") { "在访达中显示" } else { "在文件夹中显示" })
+                                    .label("在文件夹中显示")
                                     .ghost()
                                     .xsmall()
                                     .on_click(move |_, _, cx| cx.reveal_path(&p)),

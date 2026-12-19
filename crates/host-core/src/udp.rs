@@ -228,11 +228,7 @@ impl Udp {
         let me = self.clone();
         std::thread::Builder::new()
             .name("host-udp-rx".into())
-            .spawn(move || {
-                #[cfg(target_os = "macos")]
-                raise_priority();
-                me.recv_loop()
-            })
+            .spawn(move || me.recv_loop())
             .unwrap();
         let me = self.clone();
         std::thread::Builder::new()
@@ -601,15 +597,7 @@ pub fn raise_priority() {
     }
 }
 
-/// macOS: the user-interactive QoS class, as the host's UDP threads always had there.
-#[cfg(target_os = "macos")]
-pub fn raise_priority() {
-    unsafe {
-        let _ = libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 pub fn raise_priority() {}
 
 /// An access unit kept for NACK retransmits.

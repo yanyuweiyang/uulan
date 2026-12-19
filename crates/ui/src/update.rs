@@ -1,7 +1,7 @@
 //! 桌面端检查更新：启动半分钟后在后台查一次，之后每 6 小时一次，不打扰人；有新版本就在主窗口顶部、
 //! 侧栏「关于」和托盘菜单里提示，支持应用内一键下载、SHA-256 校验并启动系统安装程序。判断在 uulan_core::update。
 //!
-//! 网络请求用系统自带的 curl：macOS 一直有 /usr/bin/curl，Windows 10 1803 起有 System32\curl.exe
+//! 网络请求用系统自带的 curl：Windows 10 1803 起有 System32\curl.exe
 //! （uulan 本来就要 1803 以上），不为一个请求多带一套 HTTP 和 TLS 库。
 
 use crate::state::Msg;
@@ -99,11 +99,10 @@ pub fn spawn(current: String, tx: UnboundedSender<Msg>) {
 
 /// The file to download from the release page for this computer.
 pub fn asset(u: &Update) -> &'static str {
-    match (cfg!(target_os = "macos"), u.nightly) {
-        (true, false) => "uulan-macos-arm64.pkg",
-        (true, true) => "uulan-macos-arm64-nightly.pkg",
-        (false, false) => "uulan-windows-x64-setup.exe",
-        (false, true) => "uulan-windows-x64-nightly-setup.exe",
+    if u.nightly {
+        "uulan-windows-x64-nightly-setup.exe"
+    } else {
+        "uulan-windows-x64-setup.exe"
     }
 }
 
@@ -210,18 +209,6 @@ pub fn download_and_launch(u: &Update, mut on_stage: impl FnMut(InstallStage)) -
     launch_installer(&dest)
 }
 
-#[cfg(target_os = "macos")]
-fn launch_installer(path: &Path) -> Result<String, String> {
-    let status = Command::new("/usr/bin/open")
-        .arg(path)
-        .status()
-        .map_err(|e| format!("无法打开安装器：{e}"))?;
-    if !status.success() {
-        return Err("打开系统安装器失败，可点击「发布页」手动下载".into());
-    }
-    Ok("已打开系统安装器，按提示完成后会自动重启 uulan".into())
-}
-
 #[cfg(windows)]
 fn launch_installer(path: &Path) -> Result<String, String> {
     use std::ffi::OsStr;
@@ -256,7 +243,7 @@ fn launch_installer(path: &Path) -> Result<String, String> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(windows))]
 fn launch_installer(_path: &Path) -> Result<String, String> {
     Err("当前系统不支持自动安装，请前往发布页手动下载".into())
 }
@@ -270,14 +257,14 @@ mod tests {
     fn verify_file_accepts_matching_sha_and_rejects_mismatch() {
         let dir = std::env::temp_dir().join(format!("uulan-verify-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
-        let p = dir.join("test.pkg");
+        let p = dir.join("test-setup.exe");
         fs::write(&p, b"abc").unwrap();
         let good_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let sums = format!("{good_sha}  uulan-macos-arm64.pkg\n");
-        assert!(verify_file(&p, &sums, "uulan-macos-arm64.pkg").is_ok());
-        assert!(verify_file(&p, &sums, "other.pkg").is_err());
-        let bad = "0000000000000000000000000000000000000000000000000000000000000000  uulan-macos-arm64.pkg\n";
-        assert!(verify_file(&p, bad, "uulan-macos-arm64.pkg").is_err());
+        let sums = format!("{good_sha}  uulan-windows-x64-setup.exe\n");
+        assert!(verify_file(&p, &sums, "uulan-windows-x64-setup.exe").is_ok());
+        assert!(verify_file(&p, &sums, "other.exe").is_err());
+        let bad = "0000000000000000000000000000000000000000000000000000000000000000  uulan-windows-x64-setup.exe\n";
+        assert!(verify_file(&p, bad, "uulan-windows-x64-setup.exe").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

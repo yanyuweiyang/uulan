@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/jizizr/uulan"
 publish = false
-description = "uulan for Windows and macOS: viewer, host and the shared GPUI main window"
+description = "uulan for Windows: viewer, host and the shared GPUI main window"
 build = "build.rs"
 
 [[bin]]
@@ -20,13 +20,6 @@ serde_json = "1"
 uulan-core = { path = "../crates/core", features = ["pictures"] }
 uulan-host-core = { path = "../crates/host-core" }
 uulan-ui = { path = "../crates/ui" }
-
-[build-dependencies]
-serde_json = "1"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# The viewer's C interface for the Swift side, shared with iOS and Android.
-uulan-mobile-ffi = { path = "../crates/mobile-ffi" }
 
 [target.'cfg(windows)'.dependencies]
 # For #[implement] (COM objects: the clipboard's virtual files).

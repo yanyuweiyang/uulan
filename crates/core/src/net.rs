@@ -944,7 +944,7 @@ pub fn raise_thread_priority() {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_os = "ios")]
     unsafe {
         extern "C" {
             fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
@@ -1139,7 +1139,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         let stop = stop.clone();
         let stats = stats.clone();
         std::thread::Builder::new().name("tcp-rx".into()).spawn(move || {
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(target_os = "ios")]
             raise_thread_priority();
             let mut last_targets_rev: Option<u32> = None;
             let reason = loop {

@@ -1,6 +1,5 @@
-//! uulan for Windows and macOS: the shared GPUI main window (devices, this computer,
-//! settings), and per platform the viewer window and the host (Windows: D3D11 viewer and the
-//! Rust host in win/ and host/; macOS: the Swift host and viewer in ../host, see mac/).
+//! uulan for Windows: the GPUI main window (devices, this computer, settings),
+//! and the D3D11 viewer window and Rust host in win/ and host/.
 //!
 //! Without arguments it opens the main window. With a host argument it opens the main window
 //! and connects right away; with --headless it only receives and measures.
@@ -14,8 +13,6 @@ mod autostart;
 mod host;
 #[cfg(windows)]
 mod host_backend;
-#[cfg(target_os = "macos")]
-mod mac;
 #[cfg(any(windows, test))]
 mod pixels;
 #[cfg(windows)]
@@ -32,12 +29,11 @@ use uulan_core::clip_watch;
 use anyhow::{bail, Context, Result};
 use config::{CodecPref, Config, Resolution};
 use session::{SessionCtl, SessionEnd, SessionRequest};
-#[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 
 const USAGE: &str = "\
 usage: uulan                      open the main window
-       uulan --background         start in the tray / menu bar only
+       uulan --background         start in the tray only
        uulan <host-ip> [options]  open it and connect right away
 
   --port N            control port on the host (default 47800; UDP uses N+1)
@@ -47,16 +43,14 @@ usage: uulan                      open the main window
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
-  --codec auto|h264|hevc|hevc-regions|hevc-regions-444
+  --codec auto|h264|hevc
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
                       one the window opens on): a host with no monitor of its own makes a
                       virtual one this size
-  --no-audio          don't stream the Mac's sound
+  --no-audio          don't stream the remote computer's sound
   --no-clipboard      don't sync the clipboard
-  --cursor-in-video   draw the Mac cursor into the video instead of locally
-  --no-swap-ctrl-cmd  send Ctrl as Control (default: Ctrl<->Win swapped so
-                      Ctrl+C/V on Windows is Cmd+C/V on the Mac)
+  --cursor-in-video   draw the remote cursor into the video instead of locally
   --fullscreen        start in borderless fullscreen
   --vsync             wait for vblank when presenting
   --headless          receive and print stats only (no window)
@@ -77,9 +71,6 @@ usage: uulan                      open the main window
        uulan --decode-test FILE.h265 [--drop N,N...]
                       decode an HEVC file with Media Foundation and with the built-in
                       D3D11VA decoder, compare the pictures and the decode times
-       uulan --selftest [SECONDS]
-                      (macOS) this Mac's host and viewer against each other over 127.0.0.1:
-                      no window, no input; exit code 0 = passed (tools/selftest-mac.sh)
 
 hotkeys in the viewer (Windows): Ctrl+Alt+Shift + F fullscreen, G game mode,
   O menu, T toolbar, S stats, M minimize, Q disconnect
@@ -103,7 +94,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
     let mut screen = None;
     let (mut w, mut h) = (None, None);
     let mut bitrate = None;
-    let mut headless = !cfg!(any(windows, target_os = "macos"));
+    let mut headless = !cfg!(windows);
     let mut dump = None;
     let mut seconds = None;
     while let Some(a) = it.next() {
@@ -228,9 +219,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
 pub fn hevc_available() -> bool {
     #[cfg(windows)]
     return win::hevc_available();
-    #[cfg(target_os = "macos")]
-    return mac::hevc_available();
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(windows))]
     return true;
 }
 
@@ -239,18 +228,7 @@ fn main() {
     win::init_crash_diagnostics();
     #[cfg(windows)]
     uulan_core::set_log_hook(win::log_crumb);
-    // Finder / LaunchServices may add a process serial number (`-psn_0_1234`) to an app bundle's
-    // arguments: not ours.
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).collect();
-    #[cfg(target_os = "macos")]
-    let selftest = args.first().is_some_and(|a| a == "--selftest");
-    #[cfg(target_os = "macos")]
-    mac::init(selftest);
-    #[cfg(target_os = "macos")]
-    if selftest {
-        let seconds = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(5);
-        std::process::exit(mac::selftest(seconds));
-    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
     // Prints to a pipe (the system host asked).
     #[cfg(windows)]
     if args.first().is_some_and(|a| a == host::CLIP_FILES_ARG) {
@@ -307,7 +285,7 @@ fn main() {
         }
         return;
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     if args.first().is_some_and(|a| a == "--host") {
         if let Err(e) = run_host(&args[1..]) {
             fail(&format!("{e:#}"));
@@ -377,13 +355,6 @@ fn on_ready() -> Option<Box<dyn FnOnce(uulan_ui::MsgSender)>> {
 }
 
 /// What the shared UI needs from this platform.
-#[cfg(target_os = "macos")]
-fn platform() -> uulan_ui::Platform {
-    mac::platform()
-}
-
-/// What the shared UI needs from this platform.
-#[cfg(not(target_os = "macos"))]
 fn platform() -> uulan_ui::Platform {
     #[cfg(windows)]
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = Some(Arc::new(host_backend::WinHost::default()));
@@ -391,11 +362,10 @@ fn platform() -> uulan_ui::Platform {
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = None;
     uulan_ui::Platform {
         device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
-        os: if cfg!(windows) { proto::OS_WINDOWS } else { proto::OS_MAC },
+        os: proto::OS_WINDOWS,
         hevc_available: Arc::new(hevc_available),
         run_session: Arc::new(run_session),
         host,
-        session_command: None,
         diagnostics: Arc::new(diagnostics),
     }
 }
@@ -414,7 +384,7 @@ fn diagnostics() -> uulan_ui::Diagnostics {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(windows))]
 fn diagnostics() -> uulan_ui::Diagnostics {
     uulan_ui::Diagnostics::default()
 }
@@ -448,25 +418,6 @@ fn service_command(args: &[String]) -> Option<Result<()>> {
         "--system-host" => service::run_system_host(),
         _ => return None,
     })
-}
-
-/// Command-line host on macOS: the same Swift host as the app's (with file transfer), no window.
-#[cfg(target_os = "macos")]
-fn run_host(args: &[String]) -> Result<()> {
-    let (mut port, mut password) = (proto::DEFAULT_PORT, String::new());
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} needs a value"));
-        match a.as_str() {
-            "--port" => port = val("--port")?.parse()?,
-            "--password" => password = val("--password")?,
-            x => bail!("unknown host option {x}\n\n{USAGE}"),
-        }
-    }
-    if password.is_empty() {
-        bail!("--host needs --password");
-    }
-    mac::run_host_cli(port, &password)
 }
 
 #[cfg(windows)]

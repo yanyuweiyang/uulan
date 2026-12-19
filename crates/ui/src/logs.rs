@@ -19,7 +19,7 @@ pub fn export(platform: &Platform, app: &str) -> Result<PathBuf> {
     let mut info = format!(
         "uulan {}\n系统 {}\n设备名 {}\n导出时间 {}\n",
         crate::view::app_version(),
-        if cfg!(target_os = "macos") { "macOS" } else { "Windows" },
+        "Windows",
         platform.device_name,
         now.format("%Y-%m-%d %H:%M:%S %:z"),
     );
@@ -245,7 +245,6 @@ mod tests {
                 error: None,
             }),
             host: None,
-            session_command: None,
             diagnostics: std::sync::Arc::new(move || crate::Diagnostics {
                 log_dirs: vec![("app", a.clone()), ("service", v.clone()), ("gone", PathBuf::from("/nonexistent/uulan"))],
                 system: "显卡：Microsoft Basic Render Driver".into(),
