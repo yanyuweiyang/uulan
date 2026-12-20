@@ -79,6 +79,12 @@ impl P2pViewerTunnel {
     pub fn dial_addr(&self) -> SocketAddr {
         self.tcp
     }
+    /// Only a selected IP path qualifies for direct-path bandwidth probing.
+    pub fn is_direct(&self) -> bool {
+        let c = self.link.current.borrow().clone();
+        c.close_reason().is_none() && c.paths().iter().any(|p| p.is_selected() && p.is_ip())
+    }
+
     pub fn path(&self) -> Option<ConnPath> {
         let conn = self.link.current.borrow().clone();
         if conn.close_reason().is_some() {

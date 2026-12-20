@@ -1,6 +1,6 @@
 //! Stream adaptation, written once for every host: every 500 ms the session hands in what the
 //! platform measured (capture, encode, send) and the viewer's reports; once a second this decides
-//! the UDP pacing rate, the frame rate and bitrate, and the resolution step on a congested link.
+//! the UDP pacing rate, the bitrate, and the resolution step on a congested link.
 //! Only a link that is clearly full is acted on at once (AdaptiveController::on_report).
 
 pub mod controller;
@@ -28,7 +28,7 @@ pub struct HostInterval {
     pub encode: StageSummary,
     pub send_queue: StageSummary,
     pub send_errors: u32,
-    /// Region updates were what went out (`stream::RegionRates::active`).
+    /// Region updates were what went out.
     pub regions: bool,
 }
 
@@ -42,9 +42,10 @@ pub enum Action {
     Congest { level: usize, reason: &'static str },
 }
 
-/// Wi-Fi: when the link stays congested although the bitrate was already cut, lower the
-/// resolution one step instead of starving every frame of bits; step back up after 30 s without
-/// congestion. Clean seconds count on a still screen too.
+/// When the link stays congested although the bitrate was cut until the picture is starved of bits
+/// (`AdaptiveController::starved_kbps`), lower the resolution one step; step back up after 30 s
+/// without congestion (a bad second now and then only delays that). Clean seconds count on a still
+/// screen too.
 #[derive(Debug, Default)]
 struct CongestLadder {
     level: usize,
@@ -57,9 +58,10 @@ impl CongestLadder {
     /// `kbps`: the bitrate while `m` was measured (before `ctrl` changed it on that).
     fn tick(&mut self, m: &OneSecMetrics, ctrl: &AdaptiveController, kbps: u32, now_us: u64) -> Option<Action> {
         let active = m.enc_frames >= 10;
-        // Congested although the bitrate was already cut: not on the way down from a start the
-        // link never carried (the cuts that come of it are no sign that a lower resolution is due).
-        let cut = kbps as u64 <= ctrl.initial_kbps() as u64 * 6 / 10;
+        // Only once the bitrate has nothing left to give. Above that the cuts do the work, and what
+        // calls for them may be no slow link at all: after a burst of loss the pacing goes down to
+        // 100 Mbit/s, where 4K pictures wait for each other on a clean link.
+        let cut = kbps <= ctrl.starved_kbps() && kbps as u64 <= ctrl.initial_kbps() as u64 * 6 / 10;
         if active {
             self.net_bad.push_back(ctrl.last_net_bad() && cut);
             if self.net_bad.len() > 8 {
@@ -67,7 +69,7 @@ impl CongestLadder {
             }
         }
         if ctrl.last_net_bad() {
-            self.clean_secs = 0;
+            self.clean_secs = self.clean_secs.saturating_sub(10);
         } else if active || m.client_fresh {
             self.clean_secs += 1;
         }
@@ -94,10 +96,10 @@ impl CongestLadder {
 pub struct Adaptation {
     pub ctrl: AdaptiveController,
     pub pace: PaceController,
+    direct: bool,
     congest: CongestLadder,
     telemetry: bool,
     accum: OneSecMetrics,
-    enc_sum_us: u64,
     client_reports: usize,
     ticks: u64,
 }
@@ -107,10 +109,10 @@ impl Adaptation {
         Adaptation {
             ctrl,
             pace,
+            direct: false,
             congest: CongestLadder::default(),
             telemetry,
             accum: OneSecMetrics::default(),
-            enc_sum_us: 0,
             client_reports: 0,
             ticks: 0,
         }
@@ -120,14 +122,45 @@ impl Adaptation {
         self.congest.level
     }
 
+    /// Back to the full resolution: the session shows another display now.
+    pub fn full_resolution(&mut self) {
+        self.congest = CongestLadder::default();
+    }
+
     /// One 500 ms tick. `hidden`: the viewer's window is minimized (no resolution steps then).
     pub fn tick(&mut self, h: &HostInterval, deltas: &[TelemetryDelta], last_rx_us: u64, hidden: bool, now_us: u64) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.ctrl.is_wan() {
+            // Retain the last known path through a missing telemetry interval.
+            if let Some(latest) = deltas.last() {
+                let direct = latest.raw.direct_rx_kbps.is_some();
+                if direct != self.direct {
+                    self.direct = direct;
+                    self.accum = OneSecMetrics::default();
+                    self.client_reports = 0;
+                    self.ticks = 0;
+                    out.extend(self.ctrl.switch_path(direct, now_us).map(Action::Rate));
+                    let old = self.pace.mbps();
+                    self.pace.switch_path(direct);
+                    if old != self.pace.mbps() {
+                        out.push(Action::Pace { old, new: self.pace.mbps() });
+                    }
+                    if self.congest.level != 0 {
+                        out.push(Action::Congest { level: 0, reason: "path changed" });
+                    }
+                    self.full_resolution();
+                    return out;
+                }
+            }
+            if self.direct {
+                return out;
+            }
+        }
         let a = &mut self.accum;
         a.cap_frames += h.cap_frames;
         a.enc_frames += h.enc_frames;
         a.enc_superseded += h.enc_superseded;
         a.enc_queue_p95_us = a.enc_queue_p95_us.max(h.enc_queue.p95_us);
-        self.enc_sum_us = self.enc_sum_us.wrapping_add(h.encode.sum_us);
         a.encode_p95_us = a.encode_p95_us.max(h.encode.p95_us);
         // Region updates go on while up to BACKLOG_HOLD_US waits to be sent and hold new captures
         // beyond: waiting that long is how they keep to a slow link (fewer pictures), and a lower
@@ -154,7 +187,6 @@ impl Adaptation {
             a.pkts_missing_big = a.pkts_missing_big.wrapping_add(d.pkts_missing_big);
             a.decode_queue_max = a.decode_queue_max.max(r.decode_queue_max);
         }
-        let mut out = Vec::new();
         if self.telemetry {
             for d in deltas {
                 let r = self.ctrl.on_report(d.raw.rtt_min_us as u64, d.pkts_expected, d.pkts_missing_orig, now_us);
@@ -170,8 +202,6 @@ impl Adaptation {
         let rx_age = now_us.saturating_sub(last_rx_us);
         let mut m = std::mem::take(&mut self.accum);
         m.client_fresh = self.telemetry && self.client_reports > 0 && last_rx_us > 0 && rx_age <= 2_000_000;
-        m.encode_avg_us = if m.enc_frames > 0 { self.enc_sum_us / m.enc_frames as u64 } else { 0 };
-        self.enc_sum_us = 0;
         self.client_reports = 0;
 
         // Pacing first: loss on large frames usually means a slower hop dropping line-rate
@@ -210,8 +240,26 @@ mod tests {
     }
 
     #[test]
+    fn direct_keeps_targets_until_relay_is_reported() {
+        let ctrl = AdaptiveController::new(2560, 1440, 120, 80_000, 0, true);
+        let mut a = Adaptation::new(ctrl, PaceController::new(900, true), true);
+        let mut report = delta(91_000);
+        report.raw.direct_rx_kbps = Some(0);
+        report.pkts_missing_orig = 600;
+        for tick in 1..20 {
+            let now = tick * 500_000;
+            let reports = if tick % 2 == 1 { std::slice::from_ref(&report) } else { &[] };
+            a.tick(&HostInterval::default(), reports, now, false, now);
+            assert_eq!((a.ctrl.fps(), a.ctrl.kbps(), a.pace.mbps()), (120, 80_000, 900));
+        }
+        report.raw.direct_rx_kbps = None;
+        a.tick(&HostInterval::default(), &[report], 10_000_000, false, 10_000_000);
+        assert_eq!((a.ctrl.kbps(), a.pace.mbps()), (10_000, 25));
+    }
+
+    #[test]
     fn a_full_link_is_acted_on_between_the_evaluations() {
-        let ctrl = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
+        let ctrl = AdaptiveController::new(1920, 1080, 60, 100_000, 0, false);
         let mut a = Adaptation::new(ctrl, PaceController::default(), true);
         let host = HostInterval { cap_frames: 30, enc_frames: 30, ..Default::default() };
         let mut tick = |t: u64, rtt| a.tick(&host, &[delta(rtt)], t, false, t);
@@ -223,13 +271,13 @@ mod tests {
 
     #[test]
     fn evaluates_once_a_second_and_steps_resolution_down() {
-        let ctrl = AdaptiveController::new(1920, 1080, 60, 60, 100_000, 0, false);
+        let ctrl = AdaptiveController::new(1920, 1080, 60, 100_000, 0, false);
         let mut a = Adaptation::new(ctrl, PaceController::default(), true);
         let host = HostInterval { cap_frames: 30, enc_frames: 30, ..Default::default() };
         let mut t = 5_000_000u64;
         let mut congest = None;
         let mut rates = 0;
-        for i in 0..80 {
+        for i in 0..160 {
             t += 500_000;
             let rtt = if i < 2 { 2_000 } else { 40_000 };
             let acts = a.tick(&host, &[delta(rtt)], t, false, t);
@@ -247,7 +295,80 @@ mod tests {
         assert!(rates >= 2);
         let (level, kbps) = congest.expect("resolution step");
         assert_eq!(level, 1);
-        assert!(kbps <= 60_000);
+        assert!(kbps <= a.ctrl.starved_kbps(), "{kbps}");
+    }
+
+    /// A 4K session on a link that carries it easily, but loses the tails of big pictures from 30 s
+    /// for 12 s (which turns the pacing down to 100 Mbit/s) and then for a second every `again` s:
+    /// seconds at a lower resolution.
+    fn over_bursty_link(ask: u32, fps: u32, again: u64) -> usize {
+        let mut a = Adaptation::new(AdaptiveController::new(3840, 2160, fps, ask, 0, false), PaceController::default(), true);
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut t, mut free, mut low) = (0f64, 0f64, 0);
+        for tick in 1..=1800u64 {
+            let now = tick * 500_000;
+            let (mut waits, mut all, mut big) = (Vec::new(), 0, 0);
+            while t < now as f64 {
+                let mean = a.ctrl.kbps() as f64 * CONGEST_SCALES[a.congest_level()] * 125.0 / a.ctrl.fps() as f64;
+                // Small changes mostly, now and then much of the picture.
+                let size: f64 = if rand() < 0.12 { mean * (2.0 + 4.0 * rand()) } else { mean * 1.2 * rand() };
+                let packets = (size / 1376.0).ceil() as u32;
+                all += packets;
+                big += if packets > uulan_core::proto::BIG_FRAME_PKTS as u32 { packets } else { 0 };
+                let start = free.max(t);
+                waits.push((start - t) as u64);
+                free = start + size * 8.0 / a.pace.mbps() as f64;
+                t += 1e6 / a.ctrl.fps() as f64;
+            }
+            waits.sort_unstable();
+            let sec = now / 1_000_000;
+            let lost = if (30..42).contains(&sec) || (sec > 60 && sec % again == 0) { big / 15 } else { 0 };
+            let d = TelemetryDelta {
+                raw: ClientTelemetry { rtt_min_us: 2_500, rtt_p95_us: 4_000, ..Default::default() },
+                pkts_expected: all,
+                pkts_missing_orig: lost,
+                pkts_expected_big: big,
+                pkts_missing_big: lost,
+                ..Default::default()
+            };
+            let host = HostInterval {
+                cap_frames: waits.len() as u32,
+                enc_frames: waits.len() as u32,
+                send_queue: StageSummary { p95_us: waits[(waits.len() * 95 / 100).min(waits.len() - 1)], ..Default::default() },
+                ..Default::default()
+            };
+            a.tick(&host, &[d], now, false, now);
+            low += (tick % 2 == 0 && a.congest_level() > 0) as usize;
+        }
+        low
+    }
+
+    #[test]
+    fn slow_pacing_on_a_clean_link_keeps_the_resolution() {
+        // "Ultra" at 60 and 120 fps, 15 minutes (before: 30 to 250 s of them at 0.75 or 0.5).
+        for (ask, fps) in [(74_649, 60), (149_299, 120)] {
+            for again in [20, 40, 10_000] {
+                assert_eq!(over_bursty_link(ask, fps, again), 0, "{ask} kbit/s at {fps} fps, again every {again} s");
+            }
+        }
+    }
+
+    #[test]
+    fn a_starved_resolution_comes_back_although_a_second_is_bad_now_and_then() {
+        // 4K60 over 5 Mbit/s for a minute, then a fast link with a bad second every 20 s.
+        let s = through_queue(3840, 2160, 60, 74_649, |t| {
+            let s = t / 1_000_000;
+            if (30..90).contains(&s) || (s > 90 && s % 20 == 0) { 5_000 } else { 500_000 }
+        }, 400);
+        assert!(s.iter().any(|r| r.2 == 2), "{s:?}");
+        let last = s.iter().rev().find(|r| r.2 > 0).unwrap().0;
+        assert!(last < 250, "lower resolution until {last} s");
     }
 
     #[test]
@@ -256,7 +377,7 @@ mod tests {
         // to BACKLOG_HOLD_US waits (20 ms here), whole pictures make that wait too. Only theirs
         // turns the bitrate down; region updates' only beyond the hold.
         let run = |regions: bool, wait_us: u64| {
-            let ctrl = AdaptiveController::new(3840, 2160, 144, 144, 179_159, 0, false);
+            let ctrl = AdaptiveController::new(3840, 2160, 144, 179_159, 0, false);
             let mut a = Adaptation::new(ctrl, PaceController::default(), true);
             let host = HostInterval {
                 cap_frames: 60,
@@ -284,7 +405,7 @@ mod tests {
     /// seconds congested (in all, and after the first 30), seconds at a lower resolution, and the
     /// bitrate at the end.
     fn over_link(ask: u32, link: u32) -> (u32, u32, u32, u32) {
-        let mut c = AdaptiveController::new(3840, 2160, 144, 144, ask, 0, false);
+        let mut c = AdaptiveController::new(3840, 2160, 144, ask, 0, false);
         let mut g = CongestLadder::default();
         let (mut congested, mut late, mut low) = (0, 0, 0);
         for s in 1..=180u64 {
@@ -297,7 +418,6 @@ mod tests {
                 client_fresh: true,
                 rtt_min_us: if bad { 32_000 } else { 2_000 },
                 rtt_p95_us: if bad { 40_000 } else { 3_000 },
-                encode_avg_us: 2_000,
                 encode_p95_us: 3_000,
                 pkts_expected: 5_000,
                 ..Default::default()
@@ -330,7 +450,7 @@ mod tests {
     /// 250 ms (what a full Wi-Fi link showed), stepped every 50 ms, the viewer reporting every
     /// 500 ms: per second the bitrate, the resolution step, the smallest queue (ms) and the loss.
     fn through_queue(w: u32, h: u32, fps: u32, ask: u32, link: impl Fn(u64) -> u32, secs: u64) -> Vec<(u64, u32, usize, f64, f64)> {
-        let mut a = Adaptation::new(AdaptiveController::new(w, h, fps, fps, ask, 0, false), PaceController::default(), true);
+        let mut a = Adaptation::new(AdaptiveController::new(w, h, fps, ask, 0, false), PaceController::default(), true);
         let (mut backlog, mut sent, mut lost, mut qmin, mut qmax) = (0f64, 0f64, 0f64, f64::MAX, 0f64);
         let mut seconds = Vec::new();
         for step in 1..=secs * 20 {

@@ -38,7 +38,7 @@ pub type Output = Arc<dyn Fn(Encoded) + Send + Sync>;
 pub struct EncStats {
     pub frames: AtomicU64,
     pub keyframes: AtomicU64,
-    pub encode_us_sum: AtomicU64,
+    pub times: std::sync::Mutex<uulan_host_core::stats::StageSampler>,
 }
 
 /// Media Foundation objects are free-threaded (COM is initialised MTA on every thread here).
@@ -962,7 +962,7 @@ impl SoftEncoder {
             if key {
                 self.stats.keyframes.fetch_add(1, Relaxed);
             }
-            self.stats.encode_us_sum.fetch_add(now_us().saturating_sub(started), Relaxed);
+            self.stats.times.lock().unwrap().record(now_us().saturating_sub(started));
             let id = self.next_id.fetch_add(1, Relaxed);
             (self.out)(Encoded { data, key, capture_us: (t / 10).max(0) as u64, id });
         }
@@ -1046,7 +1046,7 @@ impl Inner {
             self.stats.keyframes.fetch_add(1, Relaxed);
         }
         if let Some(us) = submitted {
-            self.stats.encode_us_sum.fetch_add(done.saturating_sub(us), Relaxed);
+            self.stats.times.lock().unwrap().record(done.saturating_sub(us));
         }
         let id = self.next_id.fetch_add(1, Relaxed);
         (self.out)(Encoded { data, key, capture_us: (t / 10).max(0) as u64, id });

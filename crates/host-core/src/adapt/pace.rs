@@ -44,6 +44,13 @@ impl PaceController {
         }
     }
 
+    pub(super) fn switch_path(&mut self, direct: bool) {
+        *self = Self::new(self.max_mbps, true);
+        if direct {
+            self.mbps = self.max_mbps;
+        }
+    }
+
     pub fn mbps(&self) -> u32 {
         self.mbps
     }

@@ -958,6 +958,10 @@ fn init_session(
     };
 
     // Prefer quarter-resolution two-pass for sharper CBR motion; fall back cleanly if unsupported.
+    if std::env::var("UULAN_NVENC_SINGLE_PASS").as_deref() == Ok("1") {
+        let (sess, cfg) = try_open(false)?;
+        return Ok((sess, cfg, false));
+    }
     match try_open(true) {
         Ok((sess, cfg)) => Ok((sess, cfg, true)),
         Err(e) => {
@@ -1307,7 +1311,7 @@ impl NvencEncoder {
         if key {
             self.stats.keyframes.fetch_add(1, Relaxed);
         }
-        self.stats.encode_us_sum.fetch_add(now_us().saturating_sub(submit_us), Relaxed);
+        self.stats.times.lock().unwrap().record(now_us().saturating_sub(submit_us));
         let id = self.next_id.fetch_add(1, Relaxed);
         (self.out)(Encoded { data, key, capture_us: (out_ts / 10).max(0) as u64, id });
         Ok(())

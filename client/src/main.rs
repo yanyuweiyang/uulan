@@ -66,6 +66,7 @@ usage: uulan                      open the main window
                       (--quiet: errors only on stderr, no message box; the setup program)
        uulan --set-autostart on|off
                       (Windows, as administrator) start in the tray when anyone signs in
+       uulan --host-benchmark [seconds] [fps] [height|0=native] [hevc|h264] [auto|wgc]
        uulan --host-probe
                       list displays and hardware encoders, then exit
        uulan --decode-test FILE.h265 [--drop N,N...]
@@ -249,6 +250,14 @@ fn main() {
     #[cfg(windows)]
     if !args.is_empty() {
         win::attach_console();
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--host-benchmark") {
+        if let Err(e) = host::benchmark::run(&args[1..]) {
+            eprintln!("benchmark failed: {e:#}");
+            std::process::exit(1);
+        }
+        return;
     }
     #[cfg(windows)]
     if args.first().is_some_and(|a| a == "--host-probe") {

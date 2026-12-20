@@ -431,6 +431,10 @@ pub struct Capture {
 
 impl Capture {
     pub fn new(d: &Display) -> Result<Capture> {
+        Self::open(d, false)
+    }
+
+    pub(super) fn open(d: &Display, force_wgc: bool) -> Result<Capture> {
         unsafe {
             let t0 = Instant::now();
             let (adapter, output) = displays::open(d)
@@ -490,7 +494,10 @@ impl Capture {
             };
             super::desktop::follow();
             let mut mode = "duplication";
-            if let Err(e) = c.duplicate() {
+            if force_wgc {
+                c.wgc = Some(super::wgc::WgcCapture::new(&c.device, r, c.native)?);
+                mode = "WGC";
+            } else if let Err(e) = c.duplicate() {
                 if e.is::<SecureDesktop>() {
                     return Err(e);
                 }

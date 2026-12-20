@@ -231,7 +231,7 @@ impl HostSession for WinSession {
             superseded: AtomicU64::new(0),
             desktop: AtomicU64::new(0),
             enc_queue: Mutex::new(StageSampler::new(256)),
-            base: Mutex::new([0; 6]),
+            base: Mutex::new([0; 5]),
         });
         let (tx, rx) = sync_channel(1);
         {
@@ -571,8 +571,8 @@ struct VideoCtl {
     /// rate is the screen not changing or the pipeline not keeping up.
     desktop: AtomicU64,
     enc_queue: Mutex<StageSampler>,
-    /// Counters at the last take_stats: captured, superseded, encoded, keyframes, encode µs, desktop.
-    base: Mutex<[u64; 6]>,
+    /// Counters at the last take_stats: captured, superseded, encoded, keyframes, desktop.
+    base: Mutex<[u64; 5]>,
 }
 
 impl VideoCtl {
@@ -612,15 +612,12 @@ impl Video for WinVideo {
             c.superseded.load(Relaxed),
             s.frames.load(Relaxed),
             s.keyframes.load(Relaxed),
-            s.encode_us_sum.load(Relaxed),
             c.desktop.load(Relaxed),
         ];
         let mut base = c.base.lock().unwrap();
-        let d: Vec<u64> = now.iter().zip(base.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+        let d: [u64; 5] = std::array::from_fn(|i| now[i].wrapping_sub(base[i]));
         *base = now;
         drop(base);
-        // The encoder keeps a running sum of its time: an average per tick, no percentile.
-        let enc_sum = d[4];
         VideoStats {
             captured: d[0] as u32,
             superseded: d[1] as u32,
@@ -628,9 +625,9 @@ impl Video for WinVideo {
             keyframes: d[3] as u32,
             whole: None,
             dropped: 0,
-            desktop: Some(d[5] as u32),
+            desktop: Some(d[4] as u32),
             enc_queue: c.enc_queue.lock().unwrap().take(),
-            encode: uulan_host_core::stats::StageSummary::from_sum(d[2], enc_sum, 0),
+            encode: s.times.lock().unwrap().take(),
             capture_delay: Default::default(),
         }
     }
@@ -744,7 +741,8 @@ fn video_main(
     }
     uulan_host_core::udp::raise_priority();
     let next_id = Arc::new(AtomicU32::new(1));
-    let out: Output = Arc::new(move |e: Encoded| frames.send_frame(e.data, e.key, e.capture_us, now_us(), e.id));
+    let sender = frames.clone();
+    let out: Output = Arc::new(move |e: Encoded| sender.send_frame(e.data, e.key, e.capture_us, now_us(), e.id));
     let setup = Setup { ctl: &ctl, spec: &spec, next_id: next_id.clone(), out };
     let (cap, enc, base, cur, ms) = match setup.open(&display, composite.as_ref(), spec.viewport, None) {
         Ok(x) => x,
@@ -768,7 +766,7 @@ fn video_main(
     let mut current = (display.device.clone(), display.virt);
     loop {
         let c = cap.as_mut().unwrap();
-        let (mut to, mut to_comp) = match video_loop(&ctl, c, &mut enc, &mut cur, &setup) {
+        let (mut to, mut to_comp) = match video_loop(&ctl, c, &mut enc, &mut cur, &setup, &frames) {
             Ok(None) => break,
             Ok(Some(x)) => x,
             Err(e) => {
@@ -847,6 +845,7 @@ fn video_loop(
     enc_slot: &mut Option<Encoder>,
     cur: &mut (u32, u32),
     setup: &Setup,
+    frames: &FrameOut,
 ) -> Result<Option<(Display, Option<displays::CompositeLayout>)>> {
     let mut pending: Option<u64> = None;
     // The pending picture was due, but the encoder had no room for it.
@@ -974,6 +973,11 @@ fn video_loop(
             pending = Some(now_us());
         }
         if let Some(t) = pending.filter(|_| Instant::now() >= next_due) {
+            if let Some(delay) = frames.video_retry_delay() {
+                pending_blocked = false;
+                next_due = Instant::now() + delay;
+                continue;
+            }
             if !enc.wait_ready(Duration::from_millis(2)) {
                 pending_blocked = true;
             } else {

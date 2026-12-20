@@ -343,6 +343,7 @@ pub struct Stats {
     pub pending_size: AtomicU64,
 
     // Dedicated telemetry cumulative u32 counters (never reset by take())
+    pub direct_path: AtomicBool,
     telem_frames_rx: AtomicU32,
     telem_frames_rendered: AtomicU32,
     telem_drops_net: AtomicU32,
@@ -1495,6 +1496,7 @@ struct UdpRx {
     host: SocketAddr,
     token: u32,
     telemetry_enabled: bool,
+    video_interval_bytes: u64,
     telem_seq: u32,
     frames: BTreeMap<u32, Asm>,
     next: Option<u32>,
@@ -1588,6 +1590,7 @@ impl UdpRx {
             host,
             token,
             telemetry_enabled,
+            video_interval_bytes: 0,
             telem_seq: 0,
             frames: BTreeMap::new(),
             next: None,
@@ -1732,7 +1735,10 @@ impl UdpRx {
             flags |= TELEM_F_TEARING;
         }
 
-        let mut w = Writer::with_capacity(8 + 112);
+        let bytes = std::mem::take(&mut self.video_interval_bytes);
+        let direct = self.wan && self.stats.direct_path.load(Relaxed) && interval_ms > 0;
+        if direct { flags |= TELEM_F_DIRECT_RATE; }
+        let mut w = Writer::with_capacity(8 + 116);
         w.udp_header(U_TELEMETRY, 0, self.token)
             .u8(TELEMETRY_SCHEMA)
             .u8(flags)
@@ -1765,7 +1771,9 @@ impl UdpRx {
             .u16(decode_queue_max)
             .u32(self.stats.telem_pkts_expected_big.load(Relaxed))
             .u32(self.stats.telem_pkts_missing_big.load(Relaxed));
-        debug_assert_eq!(w.0.len(), 8 + 112);
+        if direct {
+            w.u32((bytes * 8 / u64::from(interval_ms)).min(u32::MAX as u64) as u32);
+        }
         self.send(&w.0);
     }
 
@@ -2008,6 +2016,7 @@ impl UdpRx {
         if idx == count - 1 {
             a.last_len = payload.len();
         }
+        self.video_interval_bytes += payload.len() as u64;
         self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
         if !a.complete() && !a.fec_groups.is_empty() {
             a.try_recover_fec(&self.stats);

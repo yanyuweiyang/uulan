@@ -1862,6 +1862,7 @@ impl Ui {
     fn tick_stats(&self) {
         let conn = self.conn.borrow();
         let Some(c) = conn.as_ref() else { return };
+        c.stats.direct_path.store(self.tunnel.as_ref().is_some_and(|t| t.is_direct()), Relaxed);
         let s = c.stats.take();
         let i = &c.info;
         let codec = session_ui::codec_name(i.hevc, i.chroma_444, i.regions);
@@ -1882,8 +1883,8 @@ impl Ui {
                 None => "P2P",
             };
             format!(
-                "{}×{} {}  ·  {}  ·  {} (RTT {:.0} ms)  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
-                sw, sh, codec, fps_tag, path, s.rtt_ms, s.latency_avg_ms, mbps
+                "{}×{} {}  ·  {}  ·  {} (RTT {:.0} ms)  ·  延迟 {:.0} ms  ·  实收 {:.1} / 目标 {:.1} Mbit/s",
+                sw, sh, codec, fps_tag, path, s.rtt_ms, s.latency_avg_ms, mbps, s.target_kbps as f64 / 1000.0
             )
         } else {
             format!(

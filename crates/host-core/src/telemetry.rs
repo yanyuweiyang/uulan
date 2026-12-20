@@ -5,6 +5,7 @@ use uulan_core::proto::{TELEM_F_CLOCK_VALID, TELEM_F_TEARING, TELEM_F_VSYNC};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClientTelemetry {
+    pub direct_rx_kbps: Option<u32>,
     pub schema: u8,
     pub flags: u8,
     pub interval_ms: u16,
@@ -50,6 +51,8 @@ impl ClientTelemetry {
         let h = |o: usize| u16::from_le_bytes(b[o..o + 2].try_into().unwrap());
         let big = b[0] >= 2 && b.len() >= 112;
         Some(ClientTelemetry {
+            direct_rx_kbps: (big && b.len() >= 116 && b[1] & uulan_core::proto::TELEM_F_DIRECT_RATE != 0)
+                .then(|| u(112)),
             schema: b[0],
             flags: b[1],
             interval_ms: h(2),
@@ -170,6 +173,18 @@ mod tests {
         b[96..100].copy_from_slice(&miss.to_le_bytes());
         b[104..108].copy_from_slice(&(exp / 2).to_le_bytes());
         b
+    }
+
+    #[test]
+    fn direct_rate_requires_schema_flag_and_complete_tail() {
+        let mut b = report(1, 1000, 0);
+        b.extend_from_slice(&12_500u32.to_le_bytes());
+        assert_eq!(ClientTelemetry::parse(&b).unwrap().direct_rx_kbps, None);
+        b[1] |= uulan_core::proto::TELEM_F_DIRECT_RATE;
+        assert_eq!(ClientTelemetry::parse(&b[..115]).unwrap().direct_rx_kbps, None);
+        assert_eq!(ClientTelemetry::parse(&b).unwrap().direct_rx_kbps, Some(12_500));
+        b[0] = 1;
+        assert_eq!(ClientTelemetry::parse(&b).unwrap().direct_rx_kbps, None);
     }
 
     #[test]

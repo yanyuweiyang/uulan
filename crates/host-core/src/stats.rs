@@ -5,6 +5,8 @@ pub struct StageSummary {
     pub count: u64,
     pub sum_us: u64,
     pub avg_us: u64,
+    pub p50_us: u64,
+    pub p99_us: u64,
     pub p95_us: u64,
     pub max_us: u64,
 }
@@ -13,7 +15,7 @@ impl StageSummary {
     /// One summary for a stage measured elsewhere as a running sum and count (no percentile).
     pub fn from_sum(count: u64, sum_us: u64, max_us: u64) -> Self {
         let avg = if count > 0 { sum_us / count } else { 0 };
-        StageSummary { count, sum_us, avg_us: avg, p95_us: max_us.max(avg), max_us }
+        StageSummary { count, sum_us, avg_us: avg, p95_us: max_us.max(avg), max_us, ..Default::default() }
     }
 }
 
@@ -60,16 +62,12 @@ impl StageSampler {
             return StageSummary::default();
         }
         let avg_us = sum_us / count;
-        let p95_us = if self.samples.is_empty() {
-            avg_us
-        } else {
-            self.samples.sort_unstable();
-            let n = self.samples.len();
-            let idx = ((n * 95).div_ceil(100)).saturating_sub(1).min(n - 1);
-            self.samples[idx]
-        };
+        // cap >= 1; a non-empty interval always retains at least one sample.
+        self.samples.sort_unstable();
+        let pct = |p: usize| self.samples[(self.samples.len() * p).div_ceil(100) - 1];
+        let (p50_us, p95_us, p99_us) = (pct(50), pct(95), pct(99));
         self.samples.clear();
-        StageSummary { count, sum_us, avg_us, p95_us, max_us }
+        StageSummary { count, sum_us, avg_us, p50_us, p95_us, p99_us, max_us }
     }
 }
 
@@ -84,8 +82,19 @@ mod tests {
             s.record(i);
         }
         let t = s.take();
+        assert_eq!((t.p50_us, t.p99_us), (50, 99));
         assert_eq!((t.count, t.avg_us, t.p95_us, t.max_us), (100, 50, 95, 100));
         assert_eq!(s.take(), StageSummary::default());
+    }
+
+    #[test]
+    fn sparse_tail_and_single_sample() {
+        let mut sampler = StageSampler::default();
+        sampler.record(7);
+        assert_eq!(sampler.take().p99_us, 7);
+        for i in 0..100 { sampler.record(if i < 6 { 9000 } else { 2000 }); }
+        let s = sampler.take();
+        assert_eq!((s.avg_us, s.p50_us, s.p95_us, s.p99_us), (2420, 2000, 9000, 9000));
     }
 
     #[test]

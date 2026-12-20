@@ -295,9 +295,12 @@ fn viewer_and_engine_over_loopback() {
     assert_eq!(seen.lock().unwrap().resizes[0], (1280, 720));
     wait_for("stream size", || client.stats.pending_size.load(Relaxed) >> 32 == (1280u64 << 16 | 720));
 
-    // Minimized: 10 fps.
+    // Minimizing applies the background bitrate at the negotiated frame rate.
+    let before = seen.lock().unwrap().rates.len();
     client.input.set_visible(false);
-    wait_for("hidden rate", || seen.lock().unwrap().rates.iter().any(|r| r.0 == HIDDEN_FPS));
+    wait_for("hidden rate", || seen.lock().unwrap().rates.len() > before);
+
+    assert_eq!(seen.lock().unwrap().rates.last().unwrap().0, 60);
 
     // Privacy screen: cover up, then down.
     client.input.privacy(PRIVACY_MODE_COVER, None);

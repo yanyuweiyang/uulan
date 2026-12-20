@@ -9,7 +9,7 @@ use crate::platform::*;
 use crate::privacy::PrivacyCtl;
 use crate::regions::pace::Motion;
 use crate::server::{Server, Status};
-use crate::stream::{effective_kbps, hidden_kbps, Geometry, RegionRates};
+use crate::stream::{effective_kbps, hidden_kbps, Geometry, region_updates_active};
 use crate::telemetry::{TelemetryDelta, TelemetryInbox};
 use crate::telemetry_log::{self, TelemetryLog};
 use serde_json::json;
@@ -33,6 +33,7 @@ const TICK: Duration = Duration::from_millis(500);
 /// Where encoded frames and audio go: the session's UDP peer.
 #[derive(Clone)]
 pub struct FrameOut {
+    wan: bool,
     opus: Option<Arc<Mutex<audio_codec::Encoder>>>,
     udp: Arc<Udp>,
     token: u32,
@@ -40,7 +41,7 @@ pub struct FrameOut {
 
 impl FrameOut {
     pub fn new(udp: Arc<Udp>, token: u32) -> Self {
-        FrameOut { udp, token, opus: None }
+        FrameOut { udp, token, opus: None, wan: false }
     }
 
     /// One access unit. `capture_us`/`encode_done_us`: `uulan_core::net::now_us` time (0: unknown).
@@ -52,6 +53,13 @@ impl FrameOut {
     /// A region packet (`regions::RegionCoder::finish`; only once `VideoSpec::regions` is set).
     pub fn send_region(&self, data: Vec<u8>, capture_us: u64, encode_done_us: u64, frame_id: u32) {
         self.udp.send_frame(data, VIDEO_F_REGION, capture_us, encode_done_us, frame_id, self.token);
+    }
+
+    /// Recheck the local sender queue before encoding another WAN picture.
+    /// The caller keeps capturing so a newer raw picture can replace the pending one.
+    pub fn video_retry_delay(&self) -> Option<Duration> {
+        if !self.wan { return None; }
+        wan_queue_delay(self.backlog_us())
     }
 
     /// Interleaved s16 PCM.
@@ -73,6 +81,26 @@ impl FrameOut {
     /// How long the video still waiting to be sent takes at the pacing rate.
     pub fn backlog_us(&self) -> u64 {
         self.udp.backlog_us()
+    }
+}
+
+fn wan_queue_delay(backlog_us: u64) -> Option<Duration> {
+    let excess = backlog_us.saturating_sub(crate::udp::BACKLOG_HOLD_US);
+    (excess > 0).then(|| Duration::from_micros(excess.clamp(1_000, 8_000)))
+}
+
+#[cfg(test)]
+mod wan_queue_tests {
+    use super::*;
+
+    #[test]
+    fn queue_delay_tracks_excess_and_resumes_after_drain() {
+        let budget = crate::udp::BACKLOG_HOLD_US;
+        assert_eq!(wan_queue_delay(budget), None);
+        assert_eq!(wan_queue_delay(budget + 1), Some(Duration::from_millis(1)));
+        assert_eq!(wan_queue_delay(budget + 4_000), Some(Duration::from_millis(4)));
+        assert_eq!(wan_queue_delay(u64::MAX), Some(Duration::from_millis(8)));
+        assert_eq!(wan_queue_delay(0), None);
     }
 }
 
@@ -816,7 +844,6 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         server.udp.set_packet_size(token, PacketSize::Tiny);
         server.udp.set_pace_mbps(pace.mbps() as u64);
     }
-    let req_fps = hello.fps;
     let stream = hello.grant_stream(host.caps());
     let spec = VideoSpec {
         req: hello.req,
@@ -827,12 +854,13 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {
-            let c = AdaptiveController::new(base.0, base.1, req_fps, fps, kbps, 0, wan_mode);
+            let c = AdaptiveController::new(base.0, base.1, fps, kbps, 0, wan_mode);
             (c.fps(), effective_kbps(c.kbps(), base, size))
         }),
         motion,
     };
     let mut out = FrameOut::new(server.udp.clone(), token);
+    out.wan = wan_mode;
     if spec.audio && wan_mode && ext_flags & CAP_OPUS_AUDIO != 0 {
         match audio_codec::Encoder::new() {
             Ok(enc) => out.opus = Some(Arc::new(Mutex::new(enc))),
@@ -861,7 +889,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     if info.chroma_444 {
         granted |= F_CHROMA_444;
     }
-    let ctrl = AdaptiveController::new(info.base.0, info.base.1, req_fps, fps, kbps, now_us(), wan_mode);
+    let ctrl = AdaptiveController::new(info.base.0, info.base.1, fps, kbps, now_us(), wan_mode);
     let (display_id, display_name) = platform.display();
     let ack = HelloAck {
         token,
@@ -950,7 +978,6 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         let control = Control {
             session: session.clone(),
             video,
-            regions: RegionRates::new(ctrl.fps()),
             adapt: Adaptation::new(ctrl, pace, telemetry),
             fec: FecController::new(wan_mode),
             geometry,
@@ -1005,7 +1032,6 @@ struct Control {
     video: Arc<dyn Video>,
     adapt: Adaptation,
     fec: FecController,
-    regions: RegionRates,
     geometry: Geometry,
     hidden: bool,
     resize_due: bool,
@@ -1033,9 +1059,8 @@ impl Control {
                     // asked for before it heard of the switch (sized for the old display) may
                     // have been done on the new one since.
                     let size = self.video.info().size;
-                    let (vp, congest) = (self.geometry.viewport, self.geometry.congest);
-                    self.geometry = Geometry::new(info.native, info.base, size, vp);
-                    self.geometry.congest = congest;
+                    self.geometry = Geometry::new(info.native, info.base, size, self.geometry.viewport);
+                    self.adapt.full_resolution();
                     self.cursor_scale();
                     self.resize_due = true;
                     if self.status.size != size {
@@ -1064,7 +1089,7 @@ impl Control {
     /// The frame rate and bitrate aimed for, at the session's full size.
     fn targets(&self) -> (u32, u32) {
         let c = &self.adapt.ctrl;
-        self.regions.now(c.fps(), c.kbps(), c.net_cap_kbps())
+        (c.fps(), c.kbps())
     }
 
     /// What the encoder gets: for the stream's size, and for a minimized viewer.
@@ -1072,7 +1097,7 @@ impl Control {
         let (fps, kbps) = self.targets();
         let kbps = effective_kbps(kbps, self.geometry.base, self.geometry.cur);
         if self.hidden {
-            (HIDDEN_FPS, hidden_kbps(kbps, fps))
+            (fps, hidden_kbps(kbps, fps))
         } else {
             (fps, kbps)
         }
@@ -1084,15 +1109,12 @@ impl Control {
         if (fps, kbps) == (self.status.fps, self.status.kbps) {
             return;
         }
-        if reason.is_none() {
-            log(format!("{} now: {fps} fps / {kbps} kbps", if fps > self.adapt.ctrl.fps() { "region updates" } else { "whole pictures" }));
-        }
         if !self.hidden {
             let (fps, kbps) = self.rate_now();
             self.video.set_rate(fps, kbps);
         }
         if self.telemetry {
-            let reason = reason.unwrap_or(if fps < self.status.fps { REASON_ENCODE } else { REASON_PROBE });
+            let reason = reason.unwrap_or(REASON_PROBE);
             self.session.link.send(T_STREAM_TARGETS, &hello::stream_targets(reason, fps, kbps, self.adapt.ctrl.revision()));
         }
         self.status.fps = fps;
@@ -1100,7 +1122,7 @@ impl Control {
         self.publish();
     }
 
-    /// Minimized viewer: nobody is looking, so a low frame rate.
+    /// Apply the background bitrate when the viewer is minimized.
     fn set_hidden(&mut self, h: bool) {
         if h == self.hidden {
             return;
@@ -1196,6 +1218,10 @@ impl Control {
                 "enc_queue_avg_us": v.enc_queue.avg_us,
                 "enc_queue_p95_us": v.enc_queue.p95_us,
                 "encode_avg_us": v.encode.avg_us,
+                "encode_count": v.encode.count,
+                "encode_p50_us": v.encode.p50_us,
+                "encode_p99_us": v.encode.p99_us,
+                "encode_max_us": v.encode.max_us,
                 "encode_p95_us": v.encode.p95_us,
                 "enc_superseded": v.superseded,
                 "enc_dropped": v.dropped,
@@ -1224,6 +1250,7 @@ impl Control {
                 "clock_valid": clock_valid,
                 "vsync": r.flags & TELEM_F_VSYNC != 0,
                 "tearing": r.flags & TELEM_F_TEARING != 0,
+                "direct_rx_kbps": r.direct_rx_kbps,
                 "rtt_min_us": r.rtt_min_us,
                 "rtt_p95_us": r.rtt_p95_us,
                 "cap_to_rx_avg_us": r.cap_to_rx_avg_us,
@@ -1281,9 +1308,8 @@ impl Control {
         let u = s.udp.take_interval();
         let (deltas, last_rx) = s.inbox.lock().unwrap().take();
         let now = now_us();
-        let other_rate = self.regions.sent(v.encoded, v.whole, self.adapt.ctrl.fps());
         let mut reason = None;
-        let mut host = HostInterval {
+        let host = HostInterval {
             cap_frames: v.captured,
             enc_frames: v.encoded,
             enc_superseded: v.superseded,
@@ -1291,16 +1317,13 @@ impl Control {
             encode: v.encode,
             send_queue: u.send_queue,
             send_errors: u.send_errors as u32,
-            regions: self.regions.active(),
+            regions: region_updates_active(v.encoded, v.whole),
         };
-        if other_rate {
-            (host.cap_frames, host.enc_superseded, host.enc_queue) = (v.encoded, 0, Default::default());
-        }
         for act in self.adapt.tick(&host, &deltas, last_rx, self.hidden, now) {
             match act {
                 Action::Pace { old, new } => {
                     s.udp.set_pace_mbps(new as u64);
-                    log(format!("pace {old} -> {new} Mbit/s (large-frame loss)"));
+                    log(format!("pace {old} -> {new} Mbit/s"));
                     if let Some(t) = &self.tlog {
                         let sum = |f: fn(&TelemetryDelta) -> u32| deltas.iter().map(f).sum::<u32>();
                         t.event(
@@ -1315,7 +1338,6 @@ impl Control {
                     }
                 }
                 Action::Rate(c) => {
-                    self.regions.changed(&c);
                     reason = Some(c.reason);
                     log(format!(
                         "adapt [{}] rev={}: {} fps / {} kbps -> {} fps / {} kbps (net cap {} kbps)",

@@ -5,6 +5,7 @@
 //! with SendInput for keyboard/mouse, WASAPI loopback for sound and clipboard sync.
 
 mod audio;
+pub(crate) mod benchmark;
 mod capture;
 mod clipboard;
 mod cursor;

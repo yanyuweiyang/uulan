@@ -1189,7 +1189,7 @@ impl QsvEncoder {
             if key {
                 self.stats.keyframes.fetch_add(1, Relaxed);
             }
-            self.stats.encode_us_sum.fetch_add(now_us().saturating_sub(submit_us), Relaxed);
+            self.stats.times.lock().unwrap().record(now_us().saturating_sub(submit_us));
             let id = self.next_id.fetch_add(1, Relaxed);
             (self.out)(Encoded { data, key, capture_us, id });
             if self.trial.swap(false, Relaxed) {

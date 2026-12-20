@@ -139,6 +139,8 @@ pub const CLIP_RICH_MAX_BYTES: usize = 900 * 1024;
 pub const TELEMETRY_SCHEMA: u8 = 2;
 pub const BIG_FRAME_PKTS: u16 = 48;
 pub const STREAM_TARGETS_SCHEMA: u8 = 1;
+/// A schema-2 report with a trailing direct-path video receive rate (kbit/s).
+pub const TELEM_F_DIRECT_RATE: u8 = 1 << 3;
 pub const TELEM_F_CLOCK_VALID: u8 = 1 << 0;
 pub const TELEM_F_VSYNC: u8 = 1 << 1;
 pub const TELEM_F_TEARING: u8 = 1 << 2;
@@ -149,9 +151,6 @@ pub const REASON_DECODE: u8 = 2;
 pub const REASON_NETWORK: u8 = 3;
 pub const REASON_PROBE: u8 = 4;
 pub const REASON_ROLLBACK: u8 = 5;
-/// Frame rate while the viewer's window is minimized (T_VISIBILITY 0).
-pub const HIDDEN_FPS: u32 = 10;
-
 // File connection: a second TCP connection to the control port whose first message is
 // FILE_HELLO (u32 session token) instead of T_HELLO. Same framing; both directions carry
 // batches independently. See PROTOCOL.md.
