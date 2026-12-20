@@ -701,6 +701,62 @@ fn path() -> Option<PathBuf> {
     Some(data_dir()?.join("config.json"))
 }
 
+/// Protect secret strings at the JSON file boundary (not on the wire). Machine scope is
+/// reserved for the SYSTEM host cache; the regular per-user config uses the logged-in user's DPAPI key.
+pub fn protect_json_secrets(bytes: &[u8], machine_scope: bool) -> anyhow::Result<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    transform_secrets(&mut value, |s| dpapi(s.as_bytes(), true, machine_scope).map(|b| format!("dpapi:v1:{}", data_encoding::BASE64.encode(&b))))?;
+    Ok(serde_json::to_vec_pretty(&value)?)
+}
+
+pub fn unprotect_json_secrets(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    transform_secrets(&mut value, |s| {
+        let Some(encoded) = s.strip_prefix("dpapi:v1:") else { return Ok(s.to_owned()) };
+        let encrypted = data_encoding::BASE64.decode(encoded.as_bytes()).map_err(|e| anyhow::anyhow!(e))?;
+        String::from_utf8(dpapi(&encrypted, false, false)?).map_err(|e| anyhow::anyhow!(e))
+    })?;
+    Ok(serde_json::to_vec(&value)?)
+}
+
+fn transform_secrets(value: &mut serde_json::Value, f: impl Fn(&str) -> anyhow::Result<String> + Copy) -> anyhow::Result<()> {
+    match value {
+        serde_json::Value::Object(map) => for (key, value) in map {
+            if matches!(key.as_str(), "password" | "p2p_secret_key") {
+                if let Some(s) = value.as_str() { *value = serde_json::Value::String(f(s)?); }
+            } else { transform_secrets(value, f)?; }
+        },
+        serde_json::Value::Array(items) => for value in items { transform_secrets(value, f)?; },
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn dpapi(input: &[u8], protect: bool, machine_scope: bool) -> anyhow::Result<Vec<u8>> {
+    use windows::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    let source = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    let flags = windows::Win32::Security::Cryptography::CRYPTPROTECT_UI_FORBIDDEN
+        | if machine_scope { windows::Win32::Security::Cryptography::CRYPTPROTECT_LOCAL_MACHINE } else { 0 };
+    unsafe {
+        let result = if protect {
+            CryptProtectData(&source, None, None, None, None, flags, &mut out)
+        } else {
+            CryptUnprotectData(&source, None, None, None, None, windows::Win32::Security::Cryptography::CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        };
+        result?;
+        let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(out.pbData as *mut _));
+        Ok(bytes)
+    }
+}
+
+#[cfg(not(windows))]
+fn dpapi(_input: &[u8], _protect: bool, _machine_scope: bool) -> anyhow::Result<Vec<u8>> {
+    anyhow::bail!("DPAPI is available only on Windows")
+}
+
 /// A password the person chose for this host: 4 to 32 characters, without spaces at either end
 /// (dropped) or control characters. Ok: what to keep; Err: what to tell them.
 pub fn check_password(typed: &str) -> Result<&str, &'static str> {
@@ -729,15 +785,28 @@ impl Config {
     }
 
     pub fn load() -> Config {
-        path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let Some(p) = path() else { return Config::default() };
+        let Ok(stored) = std::fs::read(&p) else { return Config::default() };
+        let encrypted = stored.windows(b"dpapi:v1:".len()).any(|w| w == b"dpapi:v1:");
+        let Ok(plain) = unprotect_json_secrets(&stored) else { return Config::default() };
+        let config: Config = match serde_json::from_slice(&plain) { Ok(config) => config, Err(_) => return Config::default() };
+        // One-time migration of the existing plaintext config, without changing the JSON schema.
+        #[cfg(windows)]
+        if !encrypted { config.save(); }
+        #[cfg(not(windows))]
+        let _ = encrypted;
+        config
     }
 
     pub fn save(&self) {
         if let Some(p) = path() {
-            if let Ok(b) = serde_json::to_vec_pretty(self) {
+            if let Ok(raw) = serde_json::to_vec_pretty(self) {
+                #[cfg(windows)]
+                // The SYSTEM service also reads the user's host settings, so use DPAPI
+                // machine scope; the profile's existing ACL remains the primary file boundary.
+                let b = match protect_json_secrets(&raw, true) { Ok(b) => b, Err(e) => { eprintln!("config encryption failed: {e:#}"); return; } };
+                #[cfg(not(windows))]
+                let b = raw;
                 // Write-then-rename: a crash mid-write must not wipe saved hosts and passwords.
                 let _ = write_atomic(&p, &b);
             }
@@ -780,6 +849,22 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_config_round_trips_only_secret_values() {
+        let input = br#"{"host":{"password":"host-pass","p2p_secret_key":"host-key"},"hosts":[{"password":"saved-pass","name":"laptop"}],"other":"visible"}"#;
+        let protected = protect_json_secrets(input, true).unwrap();
+        let text = String::from_utf8(protected.clone()).unwrap();
+        assert!(!text.contains("host-pass"));
+        assert!(!text.contains("host-key"));
+        assert!(!text.contains("saved-pass"));
+        assert!(text.contains("laptop"));
+        let plain: serde_json::Value = serde_json::from_slice(&unprotect_json_secrets(&protected).unwrap()).unwrap();
+        assert_eq!(plain["host"]["password"], "host-pass");
+        assert_eq!(plain["host"]["p2p_secret_key"], "host-key");
+        assert_eq!(plain["hosts"][0]["password"], "saved-pass");
+    }
 
     #[test]
     fn chosen_passwords() {

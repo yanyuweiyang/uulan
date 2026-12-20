@@ -790,7 +790,8 @@ fn cache_path() -> PathBuf {
 /// The console user's config.json.
 pub(crate) fn user_config() -> Option<Config> {
     let b = std::fs::read(user_data_dir()?.join("config.json")).ok()?;
-    serde_json::from_slice(&b).ok()
+    let plain = crate::config::unprotect_json_secrets(&b).ok()?;
+    serde_json::from_slice(&plain).ok()
 }
 
 /// The console user's host settings; the cached ones at the sign-in screen.
@@ -805,16 +806,20 @@ fn host_config(cached: &mut Option<(HostConfig, bool)>) -> HostConfig {
         if need_write {
             let dest = cache_path();
             let tmp = dest.with_extension("json.tmp");
-            let persisted = serde_json::to_vec(&h).is_ok_and(|bytes| {
-                std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, dest)).is_ok()
-            });
+            let persisted = serde_json::to_vec(&h).ok()
+                .and_then(|raw| crate::config::protect_json_secrets(&raw, true).ok())
+                .is_some_and(|bytes| std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, dest)).is_ok());
             // Keep the latest settings over logout even if the disk write needs a retry.
             *cached = Some((h.clone(), persisted));
         }
         return h;
     }
     if cached.is_none() {
-        *cached = std::fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).map(|h| (h, true));
+        *cached = std::fs::read(cache_path()).ok().and_then(|b| {
+            let already_protected = String::from_utf8_lossy(&b).contains("dpapi:v1:");
+            crate::config::unprotect_json_secrets(&b).ok().and_then(|plain| serde_json::from_slice(&plain).ok())
+                .map(|h| (h, already_protected))
+        });
     }
     cached.as_ref().map(|(h, _)| h.clone()).unwrap_or_default()
 }

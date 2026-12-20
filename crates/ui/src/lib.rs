@@ -154,6 +154,19 @@ impl AssetSource for AppAssets {
     }
 }
 
+// The tray observer and message pump use weak handles. The app must own the
+// receiver even at background startup and after the last window closes.
+struct ResidentState {
+    _state: Entity<AppState>,
+}
+impl Global for ResidentState {}
+
+impl AppState {
+    pub fn retain_for_app(state: &Entity<Self>, cx: &mut App) {
+        cx.set_global(ResidentState { _state: state.clone() });
+    }
+}
+
 /// Runs the GPUI application until the user quits.
 pub fn run(platform: Platform, mut launch: Launch) {
     // Quit only through AppState::quit (tray 「退出」, or closing the main window with 「关闭窗口时留在
@@ -166,6 +179,7 @@ pub fn run(platform: Platform, mut launch: Launch) {
         let background = launch.background;
         let on_ready = launch.on_ready.take();
         let state = cx.new(|cx| AppState::new(platform, cx));
+        AppState::retain_for_app(&state, cx);
         let appearance = state.read(cx).cfg.ui.appearance;
         theme::apply(appearance, cx);
         state.update(cx, |s, cx| s.startup(launch, cx));

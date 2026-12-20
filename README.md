@@ -2,11 +2,11 @@
 
 用一台 Windows 电脑控制另一台 Windows 电脑。同一个程序可以作为控制端或被控端：在同一局域网里通过设备发现或 IP 连接，跨网络时通过设备 ID 或邀请链接连接。这个分支基于 [jizizr/uulan](https://github.com/jizizr/uulan)，重点维护 Windows 被控端、公网 P2P 和高刷新率会话。
 
-**当前 Windows 版本为 1.0.3。** 本版移除了自动降低目标帧率的逻辑。如果双方协商到 120 FPS，编码负载、网络波动以及控制端窗口最小化都不会把目标改到 48 FPS 或 10 FPS。实际能看到多少帧，仍取决于屏幕刷新、采集、编码、传输和解码。
+**当前 Windows 版本为 1.0.4。** 本版用 Windows DPAPI 保护配置文件中的密码和 P2P 私钥，并修复后台托盘模式无法重新打开窗口的问题。已有明文配置会在首次读取时迁移加密。上一版移除了自动降低目标帧率的逻辑；双方协商到 120 FPS 后，编码负载、网络波动以及控制端窗口最小化不会再把目标改到 48 FPS 或 10 FPS。
 
 ## 安装与首次连接
 
-Windows x64 完整测试包名为 `uulan-1.0.3-windows-x64-setup.exe`，控制端和被控端使用同一份。安装包内含 Virtual Display Driver（VDD）26.12.3，无需另行下载驱动文件夹。此分支也可按下文从源码构建。[分支源码](https://github.com/yanyuweiyang/uulan/tree/feat/win-enhancements-v2) · [查看本 fork 的发布附件](https://github.com/yanyuweiyang/uulan/releases)
+Windows x64 安装包名为 `uulan-1.0.4-windows-x64-setup.exe`，控制端和被控端使用同一份。安装包内含 Virtual Display Driver（VDD）26.12.3，无需另行下载驱动文件夹。此分支也可按下文从源码构建。[分支源码](https://github.com/yanyuweiyang/uulan/tree/feat/win-enhancements-v2) · [查看本 fork 的发布附件](https://github.com/yanyuweiyang/uulan/releases)
 
 1. **在被控电脑上**打开「本机 → 允许被控」，确认连接密码。需要锁屏、登录界面、UAC 或无显示器被控时，安装时勾选「锁屏和 UAC 支持（系统服务）」。VDD 供无显示器、熄屏和虚拟屏幕等场景使用。
 2. **在控制电脑上**打开「设备」。同一局域网可选择自动发现的电脑，也可直接输入被控端 IP。跨网络时，先在被控端开启「允许 P2P 跨网络连接」，再把完整设备 ID 或邀请链接填到控制端，按提示连接。带密码的邀请链接只分享给获准连接的人。

@@ -71,6 +71,7 @@ fn main() {
         mac: None,
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
+    cx.update(|cx| AppState::retain_for_app(&state, cx));
     let (handle, _) = cx
         .update(|cx| {
             gpui_kit::open_window(
@@ -207,6 +208,9 @@ fn main() {
     cx.update_window(handle, |_, window, _| window.remove_window()).unwrap();
     cx.run_until_parked();
     let tx = cx.update(|cx| state.read(cx).sender());
+    drop(state);
+    cx.update(|_| ());
+    cx.run_until_parked();
     tx.unbounded_send(uulan_ui::Msg::Tray(uulan_ui::TrayCmd::ShowWindow)).unwrap();
     cx.run_until_parked();
     let reopened = cx.update(|cx| cx.windows().iter().any(|w| w.downcast::<gpui_kit::base::Root>().is_some()));
