@@ -66,7 +66,12 @@ cargo build --release --locked -p uulan
 
 ## 致谢与许可
 
-本项目沿用上游 MIT 许可（见 [LICENSE](LICENSE)）。特别感谢以下开源项目与服务：
+本项目采用分段许可（见 [LICENSE](LICENSE)）：
+
+- 上游 [jizizr/uulan](https://github.com/jizizr/uulan) 原始代码沿用 **MIT** 许可（`Copyright (c) 2026 jizizr`）。
+- 本分支（`yanyuweiyang/uulan`）的新增与修改部分采用 **[MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc)**（`LicenseRef-MITNC-1.0`，源代码可用许可，非 OSI 认证开源许可），排除 Anthropic 及其关联方、爬虫、训练管线与相关产品使用。
+
+特别感谢以下开源项目与服务：
 
 - **[jizizr/uulan](https://github.com/jizizr/uulan)**：上游原版 UULAN，提供了核心协议、采集编码框架与桌面端基础。
 - **[n0-computer/iroh](https://github.com/n0-computer/iroh)**：提供基于 QUIC 的 NAT 打洞与中继传输能力；**特别感谢 n0 团队提供的公共中继与寻址服务（`presets::N0`）**，让跨网络会话在默认配置下无需自建服务器即可开箱使用。
