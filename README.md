@@ -22,6 +22,17 @@ Windows x64 完整测试包名为 `uulan-1.0.3-windows-x64-setup.exe`，控制�
 
 帧率以双方协商值为准。码率目标也不等于实时流量：静止桌面通常只需少量数据，全屏视频和连续滚动会产生更多数据。排查卡顿时，在相同分辨率、画质和帧率下比较静止与运动两段，再一起看 RTT、实收码率和丢帧。
 
+## 本分支新增功能
+
+相比上游 [jizizr/uulan](https://github.com/jizizr/uulan)（v1.0.0），本分支面向 Windows 桌面端新增并调整了以下能力：
+
+- **公网 P2P 打洞与中继**：基于 [iroh](https://github.com/n0-computer/iroh) 实现 NAT 打洞直连与中继回退，支持通过设备 ID 或邀请链接跨网络连接；公网音频使用 Opus 编码，并针对 QUIC 链路、高 RTT 自适应与重连 UDP 复位做了调优。
+- **固定协商帧率与直连策略（1.0.3）**：移除自动降低目标帧率的逻辑；确认 P2P 直连后恢复协商的码率目标与分辨率档位。
+- **采集、编码与显示**：多显示器合成采集与 WGC 回退（支持多屏合屏）、NVENC / MFT 编码调优、D3D11 CAS 锐化、本地画面缩放 / 平移与小地图。
+- **输入与传输增强**：自适应 XOR 前向纠错（FEC）、4 ms 鼠标事件合并、MMCSS 线程优先级、自定义快捷键、局域网唤醒（WoL）与远程电源操作。
+- **桌面协作**：被控端悬浮状态栏（HUD）与冻结本地输入、双栏文件管理与断点续传、HTML / RTF 富文本双向剪贴板。
+- **仓库精简**：移除 macOS 桌面端代码、构建脚本与相关 UI 选项，以及内置自动更新检查，专注维护 Windows 桌面端（保留协议与移动端兼容字段）。
+
 ## Windows 功能
 
 - **显示和输入**：H.264 / HEVC、多显示器切换、本地光标、相对鼠标输入和系统声音。Windows 被控端发送整幅画面。
@@ -53,4 +64,12 @@ cargo build --release --locked -p uulan
 | [crates/p2p](crates/p2p) | 基于 iroh 的直连与中继隧道 |
 | [crates/core](crates/core) / [PROTOCOL.md](PROTOCOL.md) | 共用网络协议、设备发现和控制端会话 |
 
-本项目沿用上游 MIT 许可，虚拟显示器驱动来自 Virtual Display Driver 项目。[许可证](LICENSE) · [上游 UULAN](https://github.com/jizizr/uulan) · [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+## 致谢与许可
+
+本项目沿用上游 MIT 许可（见 [LICENSE](LICENSE)）。特别感谢以下开源项目与服务：
+
+- **[jizizr/uulan](https://github.com/jizizr/uulan)**：上游原版 UULAN，提供了核心协议、采集编码框架与桌面端基础。
+- **[n0-computer/iroh](https://github.com/n0-computer/iroh)**：提供基于 QUIC 的 NAT 打洞与中继传输能力；**特别感谢 n0 团队提供的公共中继与寻址服务（`presets::N0`）**，让跨网络会话在默认配置下无需自建服务器即可开箱使用。
+- **[VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)**：虚拟显示器驱动 VDD 26.12.3（MIT 许可），支持无显示器、熄屏与虚拟屏幕场景。
+- **[Intel-Media-SDK/MediaSDK](https://github.com/Intel-Media-SDK/MediaSDK)**：Intel Quick Sync 硬件编码 API 头文件绑定参考。
+- **其他核心依赖**：`gpui-fast` / `gpui-kit`（GPUI 界面框架）、`opus-rs`、`lz4_flex`、`ed25519-dalek` 等开源库。
