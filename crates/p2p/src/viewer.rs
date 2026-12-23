@@ -4,9 +4,12 @@ use iroh::{endpoint::Connection, EndpointAddr};
 use std::sync::{Arc, Mutex};
 use tokio::{
     net::{TcpListener, UdpSocket},
-    sync::watch,
+    sync::{watch, Semaphore},
     time::timeout,
 };
+
+const MAX_RX_UNI_STREAMS: usize = 64;
+const MAX_RX_UNI_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 struct Link {
     endpoint: Endpoint,
@@ -21,7 +24,10 @@ impl Link {
         if old.close_reason().is_none() {
             return Ok(old);
         }
-        let new = timeout(HANDSHAKE, self.endpoint.connect(self.remote.clone(), ALPN)).await??;
+        let new = timeout(HANDSHAKE, self.endpoint.connect(self.remote.clone(), ALPN))
+            .await
+            .map_err(|_| anyhow::anyhow!("P2P reconnect handshake timed out"))?
+            .map_err(|e| anyhow::anyhow!("P2P reconnect handshake failed: {e}"))?;
         self.current.send_replace(new.clone());
         Ok(new)
     }
@@ -45,7 +51,10 @@ impl P2pViewerTunnel {
     }
     pub(super) fn start(worker: Worker, endpoint: Endpoint, remote: EndpointAddr) -> Result<Self> {
         let (tcp, link) = worker.rt().block_on(async {
-            let conn = timeout(HANDSHAKE, endpoint.connect(remote.clone(), ALPN)).await??;
+            let conn = timeout(HANDSHAKE, endpoint.connect(remote.clone(), ALPN))
+                .await
+                .map_err(|_| anyhow::anyhow!("P2P initial handshake timed out"))?
+                .map_err(|e| anyhow::anyhow!("P2P initial handshake failed: {e}"))?;
             let (current, changes) = watch::channel(conn);
             let link = Arc::new(Link {
                 endpoint,
@@ -55,7 +64,7 @@ impl P2pViewerTunnel {
             });
             let listener = TcpListener::bind(local(0)).await?;
             let tcp = listener.local_addr()?;
-            let udp = UdpSocket::bind(local(0)).await?;
+            let udp = Arc::new(UdpSocket::bind(local(0)).await?);
             let port = udp.local_addr()?.port();
             let route = Arc::new(Mutex::new(ReturnRoute::default()));
             tokio::spawn(datagrams(udp, changes, route.clone()));
@@ -91,6 +100,14 @@ impl P2pViewerTunnel {
             return None;
         }
         path(&conn)
+    }
+
+    #[cfg(test)]
+    pub(super) fn close_connection_for_test(&self) {
+        self.link
+            .current
+            .borrow()
+            .close(0u32.into(), b"test disconnect");
     }
 }
 async fn forward(
@@ -128,12 +145,73 @@ async fn forward(
     .await??;
     pump(tcp, tx, rx).await
 }
+
+async fn receive_uni_frame(
+    mut rx: RecvStream,
+    udp: Arc<UdpSocket>,
+    route: Arc<Mutex<ReturnRoute>>,
+) {
+    let mut hdr = [0u8; super::host::UNI_FRAME_HEADER_LEN];
+    if rx.read_exact(&mut hdr).await.is_err() {
+        return;
+    }
+    if hdr[0..2] != MAGIC.to_le_bytes() || hdr[2] != U_VIDEO {
+        return;
+    }
+    let flags = hdr[3];
+    let token = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+    let frame_id = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let capture_us = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+    let len = u32::from_le_bytes(hdr[20..24].try_into().unwrap()) as usize;
+    if len == 0 || len > MAX_RX_UNI_FRAME_BYTES {
+        return;
+    }
+    let authorized = {
+        let r = route.lock().unwrap();
+        r.token == Some(token)
+    };
+    if !authorized {
+        return;
+    }
+    let mut payload = vec![0u8; len];
+    if rx.read_exact(&mut payload).await.is_err() {
+        return;
+    }
+    let addr = {
+        let r = route.lock().unwrap();
+        if r.token == Some(token) { r.addr } else { None }
+    };
+    let Some(addr) = addr else { return };
+    // Re-fragment into local loopback U_VIDEO datagrams for `UdpRx`.
+    let unit = video_payload_size(flags);
+    let count = len.div_ceil(unit);
+    if count > u16::MAX as usize {
+        return;
+    }
+    let count_u16 = count as u16;
+    let mut pkt = Vec::with_capacity(24 + unit);
+    for (idx, chunk) in payload.chunks(unit).enumerate() {
+        pkt.clear();
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.push(U_VIDEO);
+        pkt.push(flags);
+        pkt.extend_from_slice(&token.to_le_bytes());
+        pkt.extend_from_slice(&frame_id.to_le_bytes());
+        pkt.extend_from_slice(&(idx as u16).to_le_bytes());
+        pkt.extend_from_slice(&count_u16.to_le_bytes());
+        pkt.extend_from_slice(&capture_us.to_le_bytes());
+        pkt.extend_from_slice(chunk);
+        let _ = udp.send_to(&pkt, addr).await;
+    }
+}
+
 async fn datagrams(
-    udp: UdpSocket,
+    udp: Arc<UdpSocket>,
     mut changes: watch::Receiver<Connection>,
     route: Arc<Mutex<ReturnRoute>>,
 ) -> Result<()> {
     let mut buf = vec![0; 65535];
+    let uni_slots = Arc::new(Semaphore::new(MAX_RX_UNI_STREAMS));
     loop {
         let c = changes.borrow_and_update().clone();
         loop {
@@ -160,6 +238,16 @@ async fn datagrams(
                         if super::host::authorized_packet(&data,route.token){route.addr}else{None}
                     };
                     if let Some(addr)=addr{let _=udp.send_to(&data,addr).await;}
+                }
+                uni=c.accept_uni()=>{
+                    let Ok(rx) = uni else { changes.changed().await?; break };
+                    let Ok(permit) = uni_slots.clone().try_acquire_owned() else { continue };
+                    let udp = udp.clone();
+                    let route = route.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        receive_uni_frame(rx, udp, route).await;
+                    });
                 }
             }
         }

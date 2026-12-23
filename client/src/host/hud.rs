@@ -60,8 +60,11 @@ impl Hud {
 
             let (w, h) = hud_size(96, false);
             let (x, y) = initial_pos(w);
+            // Start layered + click-through (`WS_EX_TRANSPARENT`) so remote injected clicks always
+            // pass straight through the invisible HUD; `on_mouse` clears `WS_EX_TRANSPARENT` when
+            // a real local physical mouse moves on the host.
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 CLASS,
                 w!("uulan 状态条"),
                 WS_POPUP | WS_VISIBLE,
@@ -78,6 +81,7 @@ impl Hud {
                 let _ = tx.send(Err(anyhow!("CreateWindowExW failed")));
                 return;
             };
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             let dpi = GetDpiForWindow(hwnd).max(96);
             let (w, h) = hud_size(dpi, false);
             let (x, y) = initial_pos(w);
@@ -93,6 +97,7 @@ impl Hud {
                     frozen: false,
                     collapsed: false,
                     hidden: false,
+                    pass_through: true,
                     dpi,
                     font,
                     hover: None,
@@ -106,6 +111,9 @@ impl Hud {
             let kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), hmod, 0)
                 .inspect_err(|e| log(format!("host hud: no Ctrl+Alt+L hook ({e})")))
                 .ok();
+            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), hmod, 0)
+                .inspect_err(|e| log(format!("host hud: no mouse pass-through hook ({e})")))
+                .ok();
             let timer = SetTimer(hwnd, TIMER_TOPMOST, 1000, None);
             let _ = tx.send(Ok((tid, hwnd.0 as isize)));
 
@@ -116,6 +124,9 @@ impl Hud {
             }
             if timer != 0 {
                 let _ = KillTimer(hwnd, timer);
+            }
+            if let Some(hk) = mouse_hook {
+                let _ = UnhookWindowsHookEx(hk);
             }
             if let Some(hk) = kb_hook {
                 let _ = UnhookWindowsHookEx(hk);
@@ -192,6 +203,7 @@ struct HudState {
     frozen: bool,
     collapsed: bool,
     hidden: bool,
+    pass_through: bool,
     dpi: u32,
     font: HFONT,
     hover: Option<HitBtn>,
@@ -575,6 +587,33 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 }
             }
         }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// Makes the HUD click-through (`WS_EX_TRANSPARENT`) for remote `SendInput` mouse events
+/// (`LLMHF_INJECTED`) so invisible HUD areas never block remote clicks, while keeping it
+/// interactive for a local physical mouse on the host.
+unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let want_pass = (m.flags & LLMHF_INJECTED) != 0;
+        STATE.with(|s| {
+            if let Some(st) = s.borrow_mut().as_mut() {
+                if st.pass_through != want_pass {
+                    st.pass_through = want_pass;
+                    let ex = GetWindowLongW(st.hwnd, GWL_EXSTYLE) as u32;
+                    let next = if want_pass {
+                        ex | WS_EX_TRANSPARENT.0
+                    } else {
+                        ex & !WS_EX_TRANSPARENT.0
+                    };
+                    if next != ex {
+                        SetWindowLongW(st.hwnd, GWL_EXSTYLE, next as i32);
+                    }
+                }
+            }
+        });
     }
     CallNextHookEx(None, code, wparam, lparam)
 }

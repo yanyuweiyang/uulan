@@ -14,6 +14,7 @@ mod decode_test;
 mod decoder;
 mod hevc;
 mod regions;
+mod riv;
 pub(crate) mod instance;
 mod renderer;
 pub(crate) mod shell;
@@ -660,6 +661,7 @@ pub struct Stream {
     pub frames: Receiver<Frame>,
     pub video: (u32, u32),
     pub hevc: bool,
+    pub riv: bool,
     /// HEVC region updates: the pictures are composed on a canvas (regions.rs).
     pub regions: bool,
     /// Region updates: the canvas has full chroma.
@@ -925,10 +927,15 @@ struct FrameTiming {
 
 struct Current {
     s: Stream,
-    decoder: decoder::Decoder,
+    decoder: Option<decoder::Decoder>,
     /// Region updates: the canvas and the atlas decoders.
     canvas: Option<(regions::Canvas, regions::Regions)>,
+    /// RIV Hybrid receiver & hardware compositor.
+    riv: Option<riv::RivDecoder>,
     last_id: Option<u32>,
+    /// True once at least one IDR keyframe has been decoded since open/flush, meaning the decoder's
+    /// DPB is intact and may accept an H.264 LTR recovery frame (`f.ltr`).
+    dpb_valid: bool,
     errors: u32,
     /// Dropped a backlog or hit a decode error: wait for the next keyframe.
     skip_until_key: bool,
@@ -942,9 +949,15 @@ impl Current {
             canvas.invalidate();
             r.invalidate();
         }
-        self.decoder.flush();
+        if let Some(d) = &mut self.decoder {
+            d.flush();
+        }
+        if let Some(riv) = &mut self.riv {
+            riv.flush();
+        }
         self.pending.clear();
         self.last_id = None;
+        self.dpb_valid = false;
     }
 
     fn match_output(&mut self, sample_time: Option<i64>, fallback: FrameTiming) -> FrameTiming {
@@ -969,15 +982,23 @@ fn open_decoder(
     renderer: &renderer::Renderer,
     s: &Stream,
     (w, h): (u32, u32),
-) -> Result<(decoder::Decoder, Option<(regions::Canvas, regions::Regions)>)> {
+) -> Result<(Option<decoder::Decoder>, Option<(regions::Canvas, regions::Regions)>, Option<riv::RivDecoder>, String)> {
+    if s.riv {
+        let riv = riv::RivDecoder::new(&renderer.device, s.fps)?;
+        let name = riv.name.clone();
+        return Ok((None, None, Some(riv), name));
+    }
     if !s.regions {
-        return Ok((decoder::Decoder::new(&renderer.device, s.hevc, w, h, s.fps)?, None));
+        let d = decoder::Decoder::new(&renderer.device, s.hevc, w, h, s.fps)?;
+        let name = d.name.to_string();
+        return Ok((Some(d), None, None, name));
     }
     let d = decoder::Decoder::open(&renderer.device, true, w, h, s.fps, decoder::Backend::D3d11va)
         .context("HEVC 局部更新需要 D3D11VA 硬件解码")?;
+    let name = d.name.to_string();
     let canvas = regions::Canvas::new(&renderer.device, s.chroma_444)?;
     let r = regions::Regions::new(&renderer.device, (w, h), s.fps)?;
-    Ok((d, Some((canvas, r))))
+    Ok((Some(d), Some((canvas, r)), None, name))
 }
 
 fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receiver<Stream>, hwnd: isize) -> Result<()> {
@@ -1008,10 +1029,10 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
         while let Ok(s) = streams.try_recv() {
             drop(cur.take());
             renderer.invalidate_inputs();
-            log_crumb(&format!("decoder_new_start {}x{}@{} hevc={} regions={}", s.video.0, s.video.1, s.fps, s.hevc, s.regions));
-            let (decoder, canvas) = open_decoder(&renderer, &s, s.video).map_err(|e| decoder_error(e, s.hevc))?;
-            log_crumb(&format!("decoder_new_ok {}", decoder.name));
-            *shared.decoder_name.lock().unwrap() = decoder.name.to_string();
+            log_crumb(&format!("decoder_new_start {}x{}@{} hevc={} riv={} regions={}", s.video.0, s.video.1, s.fps, s.hevc, s.riv, s.regions));
+            let (decoder, canvas, riv, dec_name) = open_decoder(&renderer, &s, s.video).map_err(|e| decoder_error(e, s.hevc))?;
+            log_crumb(&format!("decoder_new_ok {dec_name}"));
+            *shared.decoder_name.lock().unwrap() = dec_name;
             s.stats.flag_vsync.store(shared.vsync.load(Relaxed), Relaxed);
             s.stats.flag_tearing.store(renderer.tearing(), Relaxed);
             // Release UdpRx to send U_HELLO only now that both renderer and decoder are ready.
@@ -1023,7 +1044,9 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 s,
                 decoder,
                 canvas,
+                riv,
                 last_id: None,
+                dpb_valid: false,
                 errors: 0,
                 skip_until_key: false,
                 pending: VecDeque::with_capacity(16),
@@ -1061,14 +1084,15 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 let backlog_limit_us = (2 * frame_interval_us).max(35_000);
                 let now = now_us();
                 let oldest_age = now.saturating_sub(batch[0].assembled_us);
-                let q_len = if c.canvas.is_some() && oldest_age <= frame_interval_us { 1 } else { batch.len() as u32 };
+                let incremental = c.canvas.is_some() || c.riv.is_some();
+                let q_len = if incremental && oldest_age <= frame_interval_us { 1 } else { batch.len() as u32 };
                 c.s.stats.record_decode_queue_len(q_len);
 
                 if c.skip_until_key {
                     if let Some(k) = batch.iter().rposition(|f| f.key) {
                         let behind = batch.len() - 1 - k;
                         let key_age = now.saturating_sub(batch[k].assembled_us);
-                        if c.canvas.is_none() && behind > 3 && (key_age > backlog_limit_us || batch.len() - k > 6) {
+                        if !incremental && behind > 3 && (key_age > backlog_limit_us || batch.len() - k > 6) {
                             c.s.stats.record_drop_decode(batch.len() as u64);
                             batch.clear();
                             c.s.input.request_keyframe_throttled();
@@ -1085,10 +1109,12 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         // Already waiting for keyframe: do not re-flush, only retry throttled request.
                         c.s.input.request_keyframe_throttled();
                     }
-                } else if c.canvas.is_some() && batch.iter().filter(|f| !f.region || uulan_core::regions::masked(&f.data)).count() <= 6 {
-                    // Region updates are small and composed on one canvas, shown once at the end of
-                    // the batch: a repaired loss lets go of many at once, and they are decoded
-                    // sooner than a new keyframe comes. (Whole pictures are not: below.)
+                } else if (c.riv.is_some() && batch.len() <= 32 && oldest_age <= 200_000)
+                    || (c.canvas.is_some() && batch.iter().filter(|f| !f.region || uulan_core::regions::masked(&f.data)).count() <= 6)
+                {
+                    // Incremental canvas updates (HEVC regions & RIV) are composed on one canvas
+                    // and presented once at the end of the batch: catching up a short burst is
+                    // far faster than flushing and requesting a large keyframe.
                     if let Some(k) = batch.iter().rposition(|f| f.key) {
                         if k > 0 {
                             if oldest_age > backlog_limit_us {
@@ -1127,6 +1153,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     }
                 }
             }
+            let mut riv_pending: Option<(FrameTiming, u64)> = None;
             for f in batch.drain(..) {
                 // The host re-sized the stream: frames from `first` on come from a new encoder at the new
                 // size. Switch decoders on its first keyframe; drop anything newer until then.
@@ -1139,10 +1166,11 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     }
                     let (w, h) = ((ps >> 48) as u32, ((ps >> 32) & 0xFFFF) as u32);
                     log_crumb(&format!("stream_resize {}x{} -> {}x{} at frame {}", c.s.video.0, c.s.video.1, w, h, f.id));
-                    let (d, canvas) = open_decoder(&renderer, &c.s, (w, h))?;
-                    *shared.decoder_name.lock().unwrap() = d.name.to_string();
+                    let (d, canvas, riv, dec_name) = open_decoder(&renderer, &c.s, (w, h))?;
+                    *shared.decoder_name.lock().unwrap() = dec_name;
                     c.decoder = d;
                     c.canvas = canvas;
+                    c.riv = riv;
                     c.s.video = (w, h);
                     video = (w, h);
                     shared.stream_size.store((w as u64) << 32 | h as u64, Relaxed);
@@ -1151,42 +1179,73 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     renderer.invalidate_inputs();
                     c.pending.clear();
                     c.last_id = None;
+                    c.dpb_valid = false;
                     c.skip_until_key = false;
                     let _ = c.s.stats.pending_size.compare_exchange(ps, 0, Relaxed, Relaxed);
                 }
                 if c.skip_until_key {
-                    if !f.key {
+                    let can_resume = f.key || (f.ltr && c.dpb_valid);
+                    if !can_resume {
                         c.s.stats.record_drop_decode(1);
                         continue;
                     }
                     c.skip_until_key = false;
                 }
-                if f.key && c.last_id.is_some_and(|l| f.id != l.wrapping_add(1)) {
+                if f.key && !f.ltr && c.last_id.is_some_and(|l| f.id != l.wrapping_add(1)) {
                     c.flush_decoder();
+                }
+                if f.key {
+                    c.dpb_valid = true;
                 }
                 c.last_id = Some(f.id);
                 let decode_start = now_us();
                 c.s.stats.record_queue_wait(decode_start.saturating_sub(f.assembled_us));
                 let timing = FrameTiming { id: f.id, capture_us: f.capture_us };
+                if let Some(riv) = &mut c.riv {
+                    match riv.feed(&f.data, f.key, f.id) {
+                        Ok(()) => {
+                            if !first_decode_logged {
+                                first_decode_logged = true;
+                                log_crumb(&format!("first_decode frame_id={} (RIV)", f.id));
+                            }
+                            riv_pending = Some((timing, decode_start));
+                            c.errors = 0;
+                        }
+                        Err(e) => {
+                            c.errors += 1;
+                            log_crumb(&format!("RIV frame {} (key={}) rejected: {e:#}", f.id, f.key));
+                            c.flush_decoder();
+                            c.skip_until_key = true;
+                            riv_pending = None;
+                            newest = None;
+                            c.s.input.request_keyframe_throttled();
+                            if c.errors > 30 {
+                                return Err(e.context("RIV decoder keeps failing"));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let dec = c.decoder.as_mut().unwrap();
                 if let Some((canvas, r)) = &mut c.canvas {
                     // A region packet: composed on the canvas, nothing comes out of the decoder later.
                     let result = if f.region {
                         if !c.s.dual_atlas && f.data.starts_with(b"UHR3") {
                             Err(anyhow::anyhow!("unnegotiated dual atlas update"))
                         } else {
-                            r.apply(canvas, &mut c.decoder, &f.data, f.id)
+                            r.apply(canvas, dec, &f.data, f.id)
                         }
                     } else {
                         if f.key {
                             r.invalidate();
                         }
-                        c.decoder.decode(&f.data, f.id).and_then(|d| {
+                        dec.decode(&f.data, f.id).and_then(|d| {
                             canvas.video(&d.context("no picture for a plain frame")?, video, f.id)
                         })
                     };
                     match result {
                         Ok(d) => {
-                            if !r.take_cold_start() && !c.decoder.stream_changed {
+                            if !r.take_cold_start() && !dec.stream_changed {
                                 c.s.stats.record_decode(now_us().saturating_sub(decode_start));
                             }
                             if !first_decode_logged {
@@ -1219,7 +1278,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                 while c.pending.len() > 32 {
                     c.pending.pop_front();
                 }
-                let decoded = c.decoder.decode(&f.data, f.id);
+                let decoded = dec.decode(&f.data, f.id);
                 let took = now_us().saturating_sub(decode_start);
                 if took > 50_000 {
                     log_crumb(&format!("slow decode: frame {} key={} {} bytes took {} ms", f.id, f.key, f.data.len(), took / 1000));
@@ -1242,6 +1301,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         c.s.stats.record_decode(decode_end.saturating_sub(decode_start));
                     }
                     Err(e) => {
+                        let is_444 = dec.is_444();
                         c.errors += 1;
                         eprintln!("decode error: {e:#}");
                         log_crumb(&format!("decode error (frame {} key={}): {e:#}", f.id, f.key));
@@ -1249,7 +1309,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         c.skip_until_key = true;
                         // A 4:4:4 stream that keeps failing (no decoder for its size, or the video
                         // processor can't take AYUV): ask the window to reconnect in 4:2:0.
-                        if c.decoder.is_444() && c.errors == 3 {
+                        if is_444 && c.errors == 3 {
                             log_crumb("4:4:4 stream keeps failing: reconnecting in 4:2:0");
                             post(hwnd, WM_APP_NO_444, 0);
                         }
@@ -1260,10 +1320,39 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     }
                 }
             }
-            if c.decoder.stream_changed {
-                c.decoder.stream_changed = false;
-                *shared.decoder_name.lock().unwrap() = c.decoder.name.to_string();
-                renderer.invalidate_inputs();
+            if let Some((timing, decode_start)) = riv_pending {
+                if let Some(riv) = &mut c.riv {
+                    match riv.present_surface() {
+                        Ok(d) => {
+                            c.s.stats.record_decode(now_us().saturating_sub(decode_start));
+                            newest = Some((d, timing));
+                        }
+                        Err(e) => {
+                            c.errors += 1;
+                            log_crumb(&format!("RIV present_surface rejected: {e:#}"));
+                            c.flush_decoder();
+                            c.skip_until_key = true;
+                            newest = None;
+                            c.s.input.request_keyframe_throttled();
+                            if c.errors > 30 {
+                                return Err(e.context("RIV present keeps failing"));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(d) = c.decoder.as_mut() {
+                if d.stream_changed {
+                    d.stream_changed = false;
+                    *shared.decoder_name.lock().unwrap() = d.name.to_string();
+                    renderer.invalidate_inputs();
+                }
+            }
+            if let Some(riv) = c.riv.as_mut() {
+                if riv.stream_changed {
+                    riv.stream_changed = false;
+                    *shared.decoder_name.lock().unwrap() = riv.name.clone();
+                }
             }
         } else {
             std::thread::sleep(Duration::from_millis(8));
@@ -1283,7 +1372,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             if let Err(e) = renderer.draw(&d, video) {
                 // AYUV (or BGRA) pictures the video processor won't take: drop this stream and let
                 // the window reconnect in 4:2:0 instead of closing.
-                if !cur.as_ref().is_some_and(|c| c.decoder.is_444() || c.canvas.is_some() && c.s.chroma_444) {
+                if !cur.as_ref().is_some_and(|c| c.decoder.as_ref().is_some_and(|d| d.is_444()) || c.canvas.is_some() && c.s.chroma_444) {
                     return Err(e);
                 }
                 log_crumb(&format!("4:4:4 picture can't be shown ({e:#}): reconnecting in 4:2:0"));

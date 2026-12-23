@@ -191,6 +191,7 @@ pub struct Renderer {
     vp: Option<Vp>,
     back_rtv: Option<ID3D11RenderTargetView>,
     stage: Option<StageSurface>,
+    bgra_srvs: HashMap<usize, ID3D11ShaderResourceView>,
     postfx: Option<PostFx>,
     postfx_failed: bool,
 }
@@ -211,7 +212,7 @@ struct Vp {
 }
 
 struct StageSurface {
-    tex: ID3D11Texture2D,
+    _tex: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
     vp_out: ID3D11VideoProcessorOutputView,
     size: (u32, u32),
@@ -541,6 +542,7 @@ impl Renderer {
                 vp: None,
                 back_rtv: None,
                 stage: None,
+                bgra_srvs: HashMap::new(),
                 postfx: None,
                 postfx_failed: false,
             })
@@ -570,6 +572,7 @@ impl Renderer {
         if let Some(vp) = self.vp.as_mut() {
             vp.inputs.clear();
         }
+        self.bgra_srvs.clear();
     }
 
     unsafe fn ensure_vp(&mut self, in_size: (u32, u32), in_format: DXGI_FORMAT, out_size: (u32, u32)) -> Result<()> {
@@ -670,7 +673,7 @@ impl Renderer {
             .CreateVideoProcessorOutputView(&tex, en, &ovd, Some(&mut vp_out))
             .context("stage vp_out")?;
         self.stage = Some(StageSurface {
-            tex,
+            _tex: tex,
             srv: srv.unwrap(),
             vp_out: vp_out.unwrap(),
             size,
@@ -769,6 +772,89 @@ impl Renderer {
             let use_bicubic = !int_scale && dst_w * 2 >= video.0 && dst_h * 2 >= video.1;
             let want_fx = zoomed || use_bicubic || (self.sharpen && !int_scale);
             let use_fx = want_fx && self.ensure_postfx();
+
+            // Direct shader draw for BGRA SRV textures (e.g. RIV lossless/composite and 4:4:4 canvas):
+            // avoids ID3D11VideoDevice::CreateVideoProcessorInputView on BGRA, which fails with
+            // E_INVALIDARG (0x80070057) on many AMD/Intel drivers and isn't needed for RGB textures.
+            let can_direct_bgra = td.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                && (td.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0
+                && td.ArraySize == 1
+                && self.ensure_postfx();
+            if can_direct_bgra {
+                let key = d.texture.as_raw() as usize;
+                if !self.bgra_srvs.contains_key(&key) {
+                    if self.bgra_srvs.len() > 64 {
+                        self.bgra_srvs.clear();
+                    }
+                    let mut srv = None;
+                    self.device
+                        .CreateShaderResourceView(&d.texture, None, Some(&mut srv))
+                        .context("CreateShaderResourceView (BGRA)")?;
+                    self.bgra_srvs.insert(key, srv.unwrap());
+                }
+                let srv = self.bgra_srvs[&key].clone();
+                let rtv = self.ensure_back_rtv()?;
+                let fx = self.postfx.as_ref().unwrap();
+                let tex_sz = (td.Width.max(1), td.Height.max(1));
+                let sx = video.0.min(td.Width) as f32 / tex_sz.0 as f32;
+                let sy = video.1.min(td.Height) as f32 / tex_sz.1 as f32;
+
+                let ctx = &self.ctx;
+                ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+                ctx.IASetInputLayout(None);
+                ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx.VSSetShader(&fx.vs, None);
+                ctx.PSSetShader(&fx.ps, None);
+                ctx.VSSetConstantBuffers(0, Some(&[Some(fx.params.clone())]));
+                ctx.PSSetConstantBuffers(0, Some(&[Some(fx.params.clone())]));
+                ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+                ctx.PSSetSamplers(0, Some(&[Some(fx.samp_linear.clone()), Some(fx.samp_point.clone())]));
+                ctx.RSSetState(None);
+                ctx.OMSetBlendState(None, None, 0xffff_ffff);
+                ctx.OMSetDepthStencilState(None, 0);
+                ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+
+                let uv = self.viewport.visible_uv_rect();
+                let uv_scaled = (uv.0 * sx, uv.1 * sy, uv.2 * sx, uv.3 * sy);
+                let (mode, weight) = if int_scale {
+                    (2.0, 0.0)
+                } else if use_bicubic {
+                    (4.0, if self.sharpen { 0.12 } else { 0.0 })
+                } else if self.sharpen {
+                    (0.0, 0.14)
+                } else {
+                    (1.0, 0.0)
+                };
+                Self::draw_fx_quad(ctx, fx, dst, uv_scaled, tex_sz, mode, weight, [0.0; 4]);
+
+                if let Some(mm) = self.viewport.minimap_rect(self.size, video) {
+                    let outer = RECT { left: mm.left - 2, top: mm.top - 2, right: mm.right + 2, bottom: mm.bottom + 2 };
+                    Self::draw_rect_outline(ctx, fx, outer, 2, [0.85, 0.88, 0.94, 1.0]);
+                    Self::draw_fx_quad(ctx, fx, mm, (0.0, 0.0, sx, sy), tex_sz, 1.0, 0.0, [0.0; 4]);
+                    let mw = (mm.right - mm.left) as f32;
+                    let mh = (mm.bottom - mm.top) as f32;
+                    let box_rect = RECT {
+                        left: mm.left + (uv.0 * mw).round() as i32,
+                        top: mm.top + (uv.1 * mh).round() as i32,
+                        right: mm.left + (uv.2 * mw).round() as i32,
+                        bottom: mm.top + (uv.3 * mh).round() as i32,
+                    };
+                    Self::draw_rect_outline(ctx, fx, box_rect, 2, [0.22, 0.78, 1.0, 1.0]);
+                }
+
+                ctx.OMSetRenderTargets(None, None);
+                ctx.PSSetShaderResources(0, Some(&[None]));
+
+                let (interval, flags) = if self.vsync {
+                    (1, DXGI_PRESENT(0))
+                } else if self.tearing {
+                    (0, DXGI_PRESENT_ALLOW_TEARING)
+                } else {
+                    (0, DXGI_PRESENT(0))
+                };
+                self.swapchain.Present(interval, flags).ok().context("Present")?;
+                return Ok(());
+            }
 
             let stage_size = if !use_fx {
                 self.size

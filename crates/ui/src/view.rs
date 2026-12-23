@@ -901,10 +901,11 @@ impl MainView {
                     size.0,
                     size.1,
                     settings.fps,
-                    match (hevc, chroma_444) {
-                        (true, true) => "HEVC 4:4:4",
-                        (true, false) => "HEVC",
-                        (false, _) => "H.264",
+                    match (settings.codec == CodecPref::Riv, hevc, chroma_444) {
+                        (true, _, _) => "RIV（无损混合）",
+                        (false, true, true) => "HEVC 4:4:4",
+                        (false, true, false) => "HEVC",
+                        (false, false, _) => "H.264",
                     },
                     kbps as f64 / 1000.0
                 ))

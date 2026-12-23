@@ -19,9 +19,12 @@ mod input;
 mod mouse;
 pub(crate) use input::self_elevated;
 mod nvenc;
+mod pace;
 mod platform;
 mod qsv;
 mod qsv_sys;
+#[cfg(target_arch = "x86_64")]
+mod riv;
 mod power;
 pub(crate) mod privacy;
 mod reason;

@@ -307,6 +307,7 @@ pub struct Stream {
     pub fps: u32,
     pub kbps: u32,
     pub hevc: bool,
+    pub riv: bool,
     pub chroma_444: bool,
     /// HEVC region updates.
     pub regions: bool,
@@ -327,6 +328,7 @@ impl Stream {
             fps: i.fps,
             kbps: i.bitrate_kbps,
             hevc: i.hevc,
+            riv: i.riv,
             chroma_444: i.chroma_444,
             regions: i.regions,
             display_id: i.display_id,
@@ -578,6 +580,13 @@ fn file_items(st: &State) -> Vec<Entry> {
 
 /// The stream's codec as menus and the status line show it.
 pub fn codec_name(hevc: bool, chroma_444: bool, regions: bool) -> &'static str {
+    codec_name_ext(hevc, false, chroma_444, regions)
+}
+
+pub fn codec_name_ext(hevc: bool, riv: bool, chroma_444: bool, regions: bool) -> &'static str {
+    if riv {
+        return "RIV";
+    }
     match (hevc, chroma_444) {
         (_, true) if regions => "HEVC 4:4:4 局部更新",
         (_, false) if regions => "HEVC 局部更新",
@@ -675,7 +684,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::sub("组合键", Icon::Keys, combos));
             let mut more = Vec::new();
             if let Some(i) = st.stream {
-                let codec = codec_name(i.hevc, i.chroma_444, i.regions);
+                let codec = codec_name_ext(i.hevc, i.riv, i.chroma_444, i.regions);
                 more.push(Entry::info(format!(
                     "{}  {}×{} @{}  {}  {:.0} Mbit/s",
                     i.host_name,
@@ -1017,6 +1026,7 @@ mod tests {
             fps: 120,
             kbps: 80_000,
             hevc: true,
+            riv: false,
             chroma_444: false,
             regions: false,
             display_id: 2,

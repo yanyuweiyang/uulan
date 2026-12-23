@@ -30,6 +30,7 @@ pub struct Params {
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hevc: bool,
+    pub riv: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
     pub audio: bool,
@@ -59,6 +60,7 @@ pub struct SessionInfo {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub hevc: bool,
+    pub riv: bool,
     pub chroma_444: bool,
     pub audio: bool,
     pub clipboard: bool,
@@ -93,6 +95,8 @@ impl SessionInfo {
 pub struct Frame {
     pub id: u32,
     pub key: bool,
+    /// An H.264 LTR recovery frame: clears skip-until-key without flushing the decoder DPB.
+    pub ltr: bool,
     /// A region packet (`regions::Update`), not an access unit.
     pub region: bool,
     pub data: Vec<u8>,
@@ -647,15 +651,15 @@ impl InputSender {
     }
 
     pub fn mouse_button(&self, button: u8, down: bool, x: u16, y: u16) {
-        let mut w = Writer::with_capacity(6);
-        w.u8(button).u8(down as u8).u16(x).u16(y);
+        let mut w = Writer::with_capacity(14);
+        w.u8(button).u8(down as u8).u16(x).u16(y).u64(now_us());
         self.tcp_send(T_MOUSE_BUTTON, &w.0);
     }
 
     /// Game mode: press/release wherever the remote pointer currently is.
     pub fn mouse_button_here(&self, button: u8, down: bool) {
-        let mut w = Writer::with_capacity(6);
-        w.u8(button).u8(down as u8 | 2).u16(0).u16(0);
+        let mut w = Writer::with_capacity(14);
+        w.u8(button).u8(down as u8 | 2).u16(0).u16(0).u64(now_us());
         self.tcp_send(T_MOUSE_BUTTON, &w.0);
     }
 
@@ -708,14 +712,15 @@ impl InputSender {
     /// Press `keys` in order and release them in reverse, bypassing the Ctrl/Win swap
     /// (scancodes are what the Mac should see: 0xE05B = Command, 0x38 = Option, 0x1D = Control).
     pub fn combo(&self, keys: &[u16]) {
+        let ts = now_us();
         for &k in keys {
-            let mut w = Writer::with_capacity(3);
-            w.u16(k).u8(1);
+            let mut w = Writer::with_capacity(11);
+            w.u16(k).u8(1).u64(ts);
             self.tcp_send(T_KEY, &w.0);
         }
         for &k in keys.iter().rev() {
-            let mut w = Writer::with_capacity(3);
-            w.u16(k).u8(0);
+            let mut w = Writer::with_capacity(11);
+            w.u16(k).u8(0).u64(ts);
             self.tcp_send(T_KEY, &w.0);
         }
     }
@@ -723,8 +728,8 @@ impl InputSender {
     /// Units of 1/120 wheel notch; dy > 0 scrolls up. `precise`: continuous scrolling (trackpad,
     /// touch), not wheel notches.
     pub fn scroll(&self, dx: i16, dy: i16, precise: bool) {
-        let mut w = Writer::with_capacity(5);
-        w.i16(dx).i16(dy).u8(if precise { SCROLL_F_PRECISE } else { 0 });
+        let mut w = Writer::with_capacity(13);
+        w.i16(dx).i16(dy).u8(if precise { SCROLL_F_PRECISE } else { 0 }).u64(now_us());
         self.tcp_send(T_SCROLL, &w.0);
     }
 
@@ -756,8 +761,8 @@ impl InputSender {
                     Some(prev) if now.duration_since(prev) > std::time::Duration::from_millis(1100) => {
                         let msg = format!("key heal: sc=0x{sc:x} stuck {} ms", now.duration_since(prev).as_millis());
                         crate::crumb(&msg);
-                        let mut w = Writer::with_capacity(3);
-                        w.u16(sc).u8(0);
+                        let mut w = Writer::with_capacity(11);
+                        w.u16(sc).u8(0).u64(now_us());
                         self.tcp_send(T_KEY, &w.0);
                         false
                     }
@@ -769,8 +774,8 @@ impl InputSender {
                 false
             }
         };
-        let mut w = Writer::with_capacity(3);
-        w.u16(sc).u8(down as u8 | (repeat as u8) << 1);
+        let mut w = Writer::with_capacity(11);
+        w.u16(sc).u8(down as u8 | (repeat as u8) << 1).u64(now_us());
         self.tcp_send(T_KEY, &w.0);
     }
 
@@ -882,6 +887,12 @@ impl InputSender {
 
     /// Shared 200 ms rate-limited keyframe request used by both UDP reassembly and decoder.
     pub fn request_keyframe_throttled(&self) -> bool {
+        self.request_recovery_throttled(None)
+    }
+
+    /// Rate-limited recovery request. When `last_decoded` is `Some(id)` (network drop with intact
+    /// decoder DPB), the host may emit a compact LTR recovery frame instead of a full IDR.
+    pub fn request_recovery_throttled(&self, last_decoded: Option<u32>) -> bool {
         let now = now_us().max(1);
         loop {
             let prev = self.last_kf_req_us.load(Relaxed);
@@ -889,7 +900,10 @@ impl InputSender {
                 return false;
             }
             if self.last_kf_req_us.compare_exchange_weak(prev, now, Relaxed, Relaxed).is_ok() {
-                self.tcp_send(T_REQUEST_KEYFRAME, &[]);
+                match last_decoded.filter(|&id| id > 0) {
+                    Some(id) => self.tcp_send(T_REQUEST_KEYFRAME, &id.to_le_bytes()),
+                    None => self.tcp_send(T_REQUEST_KEYFRAME, &[]),
+                }
                 self.stats.record_keyframe_req();
                 return true;
             }
@@ -984,7 +998,7 @@ fn hello(p: &Params) -> Vec<u8> {
         .u16(p.height)
         .u16(p.fps)
         .u32(p.bitrate_kbps)
-        .u8(p.hevc as u8)
+        .u8(if p.riv { CODEC_RIV } else if p.hevc { CODEC_HEVC } else { CODEC_H264 })
         .u8(flags)
         .u32(p.display_id)
         .u16(pw.len() as u16)
@@ -1034,7 +1048,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             height: r.u16()? as u32,
             fps: r.u16()? as u32,
             bitrate_kbps: r.u32()?,
-            hevc: r.u8()? == 1,
+            hevc: false,
+            riv: false,
             chroma_444: false,
             audio: false,
             clipboard: false,
@@ -1052,6 +1067,9 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             dual_atlas: false,
         })
         .and_then(|mut info| {
+            let codec = r.u8()?;
+            info.hevc = codec == CODEC_HEVC;
+            info.riv = codec == CODEC_RIV;
             let granted = r.u8()?;
             info.audio = granted & F_AUDIO != 0;
             info.clipboard = granted & F_CLIPBOARD != 0;
@@ -1329,6 +1347,7 @@ struct Asm {
     data: Vec<u8>,
     last_len: usize,
     key: bool,
+    ltr: bool,
     region: bool,
     cap: u64,
     first_seen: u64,
@@ -1360,6 +1379,7 @@ impl Asm {
             data: Vec::new(),
             last_len: 0,
             key: false,
+            ltr: false,
             region: false,
             cap: 0,
             first_seen: now,
@@ -1956,9 +1976,10 @@ impl UdpRx {
 
     fn on_video(&mut self, fid: u32, idx: u16, count: u16, flags: u8, cap: u64, payload: &[u8]) {
         let key = flags & VIDEO_F_KEY != 0;
+        let ltr = flags & VIDEO_F_LTR != 0;
         let region = flags & VIDEO_F_REGION != 0;
         let unit = video_payload_size(flags);
-        if count == 0 || idx >= count || payload.len() > unit || (region && (key || !self.regions)) {
+        if count == 0 || idx >= count || payload.len() > unit || (region && (key || ltr || !self.regions)) {
             return;
         }
         if unit == TINY_PAYLOAD {
@@ -1998,7 +2019,7 @@ impl UdpRx {
             }
         }
         let i = idx as usize;
-        if a.count != count || a.unit != unit || a.have[i] || (a.got > 0 && (a.key != key || a.region != region)) {
+        if a.count != count || a.unit != unit || a.have[i] || (a.got > 0 && (a.key != key || a.ltr != ltr || a.region != region)) {
             return;
         }
         if a.nacked_at[i] != 0 {
@@ -2009,6 +2030,7 @@ impl UdpRx {
         a.hi = a.hi.max(idx + 1);
         a.last_rx_alive = alive;
         a.key = key;
+        a.ltr = ltr;
         a.region = region;
         a.cap = cap;
         let off = i * unit;
@@ -2043,6 +2065,7 @@ impl UdpRx {
         payload: &[u8],
     ) {
         let key = flags & VIDEO_F_KEY != 0;
+        let ltr = flags & VIDEO_F_LTR != 0;
         let region = flags & VIDEO_F_REGION != 0;
         if region && !self.regions {
             return;
@@ -2076,10 +2099,11 @@ impl UdpRx {
         if a.count == 0 {
             a.init(count, unit, &self.stats);
         }
-        if a.count != count || a.unit != unit || a.complete() || (a.got > 0 && (a.key != key || a.region != region)) {
+        if a.count != count || a.unit != unit || a.complete() || (a.got > 0 && (a.key != key || a.ltr != ltr || a.region != region)) {
             return;
         }
         a.key = key;
+        a.ltr = ltr;
         a.region = region;
         a.cap = cap;
         a.last_rx_alive = alive;
@@ -2125,7 +2149,7 @@ impl UdpRx {
             if self.frames.get(&next).is_some_and(|a| a.complete()) {
                 let a = self.frames.remove(&next).unwrap();
                 self.next = Some(next.wrapping_add(1));
-                if self.waiting_key && !a.key {
+                if self.waiting_key && !a.key && !a.ltr {
                     self.stats.record_drop_net(1);
                     continue; // references a frame we gave up on
                 }
@@ -2133,8 +2157,13 @@ impl UdpRx {
                 self.deliver(next, a, now);
                 continue;
             }
-            // Always jump to an already-complete newer keyframe even if waiting_key == false.
-            let key = self.frames.iter().rev().find(|(id, a)| **id > next && a.complete() && a.key).map(|(id, _)| *id);
+            // Always jump to an already-complete newer keyframe (or LTR recovery frame when waiting).
+            let key = self
+                .frames
+                .iter()
+                .rev()
+                .find(|(id, a)| **id > next && a.complete() && (a.key || (self.waiting_key && a.ltr)))
+                .map(|(id, _)| *id);
             if let Some(kid) = key {
                 let skipped = kid.saturating_sub(next) as u64;
                 self.stats.record_drop_net(skipped);
@@ -2167,7 +2196,7 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
-        let f = Frame { id, key: a.key, region: a.region, data, capture_us, first_pkt_us, assembled_us, had_nack };
+        let f = Frame { id, key: a.key, ltr: a.ltr, region: a.region, data, capture_us, first_pkt_us, assembled_us, had_nack };
         if self.sink.is_none() {
             self.sink = self.sink_slot.take();
         }
@@ -2370,13 +2399,15 @@ impl UdpRx {
                     self.next = Some(next.wrapping_add(1));
                     self.waiting_key = true;
                     self.stats.record_drop_net(1);
-                    self.input.request_keyframe_throttled();
+                    let decoded = (self.last_delivered > 0).then_some(self.last_delivered);
+                    self.input.request_recovery_throttled(decoded);
                     self.try_deliver(now);
                 }
             }
         }
         if self.waiting_key {
-            self.input.request_keyframe_throttled();
+            let decoded = (self.last_delivered > 0).then_some(self.last_delivered);
+            self.input.request_recovery_throttled(decoded);
         }
         while self.frames.len() > 256 {
             if let Some((evicted_id, mut a)) = self.frames.pop_first() {
@@ -2709,6 +2740,7 @@ mod tests {
             fps: 120,
             bitrate_kbps: 58_000,
             hevc: false,
+            riv: false,
             chroma_444: false,
             cursor_in_video: false,
             audio: true,

@@ -343,7 +343,36 @@ const _: () = assert!(std::mem::size_of::<NvEncPresetConfig>() == 5128);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct NvEncPicParamsH264Prefix {
+    display_poc_syntax: u32,
+    reserved3: u32,
+    ref_pic_flag: u32,
+    colour_plane_id: u32,
+    force_intra_refresh_with_frame_cnt: u32,
+    bitfields: u32,
+    slice_type_data: *mut u8,
+    slice_type_array_cnt: u32,
+    sei_payload_array_cnt: u32,
+    sei_payload_array: *mut c_void,
+    slice_mode: u32,
+    slice_mode_data: u32,
+    ltr_mark_frame_idx: u32,
+    ltr_use_frame_bitmap: u32,
+    ltr_usage_mode: u32,
+}
+const _: () = assert!(std::mem::offset_of!(NvEncPicParamsH264Prefix, bitfields) == 20);
+const _: () = assert!(std::mem::offset_of!(NvEncPicParamsH264Prefix, ltr_mark_frame_idx) == 56);
+const _: () = assert!(std::mem::offset_of!(NvEncPicParamsH264Prefix, ltr_use_frame_bitmap) == 60);
+const _: () = assert!(std::mem::offset_of!(NvEncPicParamsH264Prefix, ltr_usage_mode) == 64);
+
+const NV_ENC_H264_PIC_LTR_MARK_FRAME: u32 = 1 << 2;
+const NV_ENC_H264_PIC_LTR_USE_FRAMES: u32 = 1 << 3;
+const LTR_MARK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 union NvEncCodecPicParams {
+    h264: NvEncPicParamsH264Prefix,
     raw_u32: [u32; 256],
     raw: [u64; 194],
 }
@@ -802,6 +831,7 @@ fn configure_codec(
     fps: u32,
     kbps: u32,
     two_pass: bool,
+    enable_ltr: bool,
 ) {
     let bps = kbps.saturating_mul(1000).max(100_000);
     let vbv = vbv_bits_for(bps, fps);
@@ -836,8 +866,18 @@ fn configure_codec(
         } else {
             let h = &mut cfg.encode_codec_config.h264;
             h.idr_period = INFINITE_GOP;
-            // bit 12 = repeatSPSPPS
+            // bit 12 = repeatSPSPPS, bit 14 = enableLTR
             h.bits |= 1 << 12;
+            if enable_ltr {
+                h.bits |= 1 << 14;
+                h.ltr_num_frames = 2;
+                h.ltr_trust_mode = 1;
+                h.max_num_ref_frames = h.max_num_ref_frames.max(4);
+            } else {
+                h.bits &= !(1 << 14);
+                h.ltr_num_frames = 0;
+                h.ltr_trust_mode = 0;
+            }
             h.separate_colour_plane_flag = 0;
             h.chroma_format_idc = if chroma_444 { 3 } else { 1 };
             h.entropy_coding_mode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
@@ -908,7 +948,7 @@ fn init_session(
     hevc: bool,
     chroma_444: bool,
     preset: u8,
-) -> Result<(SessionHandle, NvEncConfig, bool)> {
+) -> Result<(SessionHandle, NvEncConfig, bool, bool)> {
     let codec_guid = if hevc { NV_ENC_CODEC_HEVC_GUID } else { NV_ENC_CODEC_H264_GUID };
     let buffer_fmt = if chroma_444 { NV_ENC_BUFFER_FORMAT_AYUV } else { NV_ENC_BUFFER_FORMAT_NV12 };
     let get_preset = api
@@ -919,7 +959,7 @@ fn init_session(
     let create_bs =
         api.fns().nv_enc_create_bitstream_buffer.context("nvEncCreateBitstreamBuffer 缺失")?;
 
-    let try_open = |two_pass: bool| -> Result<(SessionHandle, NvEncConfig)> {
+    let try_open = |two_pass: bool, enable_ltr: bool| -> Result<(SessionHandle, NvEncConfig)> {
         let mut sess = SessionHandle::open(api, device)?;
         if !sess.encode_guids()?.contains(&codec_guid) {
             bail!("GPU NVENC 不支持 {}", if hevc { "HEVC" } else { "H.264" });
@@ -943,7 +983,7 @@ fn init_session(
 
         let mut cfg = preset_cfg.preset_cfg;
         cfg.version = NV_ENC_CONFIG_VER;
-        configure_codec(&mut cfg, hevc, chroma_444, fps, kbps, two_pass);
+        configure_codec(&mut cfg, hevc, chroma_444, fps, kbps, two_pass, enable_ltr);
 
         let mut init = build_init_params(codec_guid, preset, w, h, fps, buffer_fmt, &mut cfg);
         let st = unsafe { init_fn(sess.enc, &mut init) };
@@ -957,25 +997,40 @@ fn init_session(
         Ok((sess, cfg))
     };
 
-    // Prefer quarter-resolution two-pass for sharper CBR motion; fall back cleanly if unsupported.
-    if std::env::var("UULAN_NVENC_SINGLE_PASS").as_deref() == Ok("1") {
-        let (sess, cfg) = try_open(false)?;
-        return Ok((sess, cfg, false));
-    }
-    match try_open(true) {
-        Ok((sess, cfg)) => Ok((sess, cfg, true)),
-        Err(e) => {
-            super::log(format!("nvenc: two-pass init failed ({e:#}), retrying single-pass"));
-            let (sess, cfg) = try_open(false)?;
-            Ok((sess, cfg, false))
+    // Enable 2-slot LTR for H.264 only (per airhand's verification: HEVC NVENC does not strictly
+    // isolate short-term refs during LTR recovery). Fall back cleanly if a driver rejects LTR.
+    let want_ltr = !hevc && std::env::var("UULAN_NVENC_NO_LTR").as_deref() != Ok("1");
+    let single_pass = std::env::var("UULAN_NVENC_SINGLE_PASS").as_deref() == Ok("1");
+    let attempts: &[(bool, bool)] = match (single_pass, want_ltr) {
+        (true, true) => &[(false, true), (false, false)],
+        (true, false) => &[(false, false)],
+        (false, true) => &[(true, true), (false, true), (true, false), (false, false)],
+        (false, false) => &[(true, false), (false, false)],
+    };
+    let mut last_err = None;
+    for &(two_pass, enable_ltr) in attempts {
+        match try_open(two_pass, enable_ltr) {
+            Ok((sess, cfg)) => return Ok((sess, cfg, two_pass, enable_ltr)),
+            Err(e) => {
+                super::log(format!("nvenc: init (two_pass={two_pass}, ltr={enable_ltr}) failed: {e:#}"));
+                last_err = Some(e);
+            }
         }
     }
+    Err(last_err.unwrap_or_else(|| anyhow!("nvenc init failed")))
 }
 
 struct NvencState {
     sess: SessionHandle,
     cfg: NvEncConfig,
     two_pass: bool,
+    ltr_enabled: bool,
+    /// Frame IDs stored in LTR slots 0 and 1 (cleared on IDR; invalidated on recovery).
+    ltr_slots: [Option<u32>; 2],
+    ltr_next_slot: usize,
+    ltr_last_mark: Instant,
+    /// Pending LTR slot index to predict exclusively from on the next encode.
+    ltr_recover_slot: Option<usize>,
     fps: u32,
     kbps: u32,
     preset: u8,
@@ -1035,7 +1090,7 @@ impl NvencEncoder {
             let chroma_modes: &[bool] = if want_444 && hevc { &[true, false] } else { &[false] };
             for &c444 in chroma_modes {
                 match init_session(api, device, w, h, fps, kbps, hevc, c444, preset) {
-                    Ok((sess, cfg, two_pass)) => {
+                    Ok((sess, cfg, two_pass, ltr_enabled)) => {
                         let codec_guid = if hevc { NV_ENC_CODEC_HEVC_GUID } else { NV_ENC_CODEC_H264_GUID };
                         let buffer_fmt = if c444 { NV_ENC_BUFFER_FORMAT_AYUV } else { NV_ENC_BUFFER_FORMAT_NV12 };
                         let name = format!(
@@ -1045,7 +1100,7 @@ impl NvencEncoder {
                             if c444 { " 4:4:4" } else { "" },
                         );
                         super::log(format!(
-                            "nvenc: initialized {} {w}x{h}@{fps} {kbps} kbps (P{preset}{}, c444={c444}, two_pass={two_pass})",
+                            "nvenc: initialized {} {w}x{h}@{fps} {kbps} kbps (P{preset}{}, c444={c444}, two_pass={two_pass}, ltr={ltr_enabled})",
                             if hevc { "HEVC" } else { "H.264" },
                             if preset_locked { " pinned" } else { "" }
                         ));
@@ -1055,6 +1110,11 @@ impl NvencEncoder {
                                 sess,
                                 cfg,
                                 two_pass,
+                                ltr_enabled,
+                                ltr_slots: [None, None],
+                                ltr_next_slot: 0,
+                                ltr_last_mark: Instant::now() - LTR_MARK_INTERVAL,
+                                ltr_recover_slot: None,
                                 fps: fps.max(1),
                                 kbps,
                                 preset,
@@ -1093,6 +1153,33 @@ impl NvencEncoder {
         self.force_key.store(true, Relaxed);
     }
 
+    /// Selects the newest valid H.264 LTR slot `<= decoded_frame_id` for reference-frame
+    /// invalidation recovery, returning `true` if a valid slot was armed.
+    pub fn recover_ltr(&self, decoded_frame_id: u32) -> bool {
+        if self.hevc {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        if !st.ltr_enabled {
+            return false;
+        }
+        let best = st
+            .ltr_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, fid)| {
+                let fid = (*fid)?;
+                ((decoded_frame_id.wrapping_sub(fid) as i32) >= 0).then_some((slot, fid))
+            })
+            .max_by(|a, b| (a.1.wrapping_sub(b.1) as i32).cmp(&0));
+        if let Some((slot, _)) = best {
+            st.ltr_recover_slot = Some(slot);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_rate(&self, fps: u32, kbps: u32) {
         let mut st = self.state.lock().unwrap();
         let fps = fps.max(1);
@@ -1110,7 +1197,7 @@ impl NvencEncoder {
     fn reconfigure(&self, st: &mut NvencState, preset: u8, fps: u32, kbps: u32) -> Result<()> {
         let reconf_fn =
             self.api.fns().nv_enc_reconfigure_encoder.context("nvEncReconfigureEncoder 缺失")?;
-        configure_codec(&mut st.cfg, self.hevc, self.chroma_444, fps, kbps, st.two_pass);
+        configure_codec(&mut st.cfg, self.hevc, self.chroma_444, fps, kbps, st.two_pass, st.ltr_enabled);
         let mut reconf: NvEncReconfigureParams = unsafe { std::mem::zeroed() };
         reconf.version = NV_ENC_RECONFIGURE_PARAMS_VER;
         reconf.re_init_encode_params = build_init_params(
@@ -1245,6 +1332,22 @@ impl NvencEncoder {
         let frame_idx = st.frame_idx;
         st.frame_idx = st.frame_idx.wrapping_add(1);
         let force_idr = self.force_key.swap(false, Relaxed);
+        let recover_slot = if force_idr {
+            st.ltr_recover_slot = None;
+            None
+        } else {
+            st.ltr_recover_slot.take()
+        };
+        let mark_slot = if !self.hevc
+            && st.ltr_enabled
+            && !force_idr
+            && recover_slot.is_none()
+            && st.ltr_last_mark.elapsed() >= LTR_MARK_INTERVAL
+        {
+            Some(st.ltr_next_slot)
+        } else {
+            None
+        };
 
         let enc_fn = self.api.fns().nv_enc_encode_picture.context("nvEncEncodePicture 缺失")?;
         let mut pic: NvEncPicParams = unsafe { std::mem::zeroed() };
@@ -1260,6 +1363,17 @@ impl NvencEncoder {
         pic.buffer_fmt = map.mapped_buffer_fmt;
         pic.picture_struct = NV_ENC_PIC_STRUCT_FRAME;
         pic.picture_type = NV_ENC_PIC_TYPE_UNKNOWN;
+        if let Some(slot) = recover_slot {
+            unsafe {
+                pic.codec_pic_params.h264.bitfields |= NV_ENC_H264_PIC_LTR_USE_FRAMES;
+                pic.codec_pic_params.h264.ltr_use_frame_bitmap = 1u32 << slot;
+            }
+        } else if let Some(slot) = mark_slot {
+            unsafe {
+                pic.codec_pic_params.h264.bitfields |= NV_ENC_H264_PIC_LTR_MARK_FRAME;
+                pic.codec_pic_params.h264.ltr_mark_frame_idx = slot as u32;
+            }
+        }
 
         let mut tries = 0u32;
         loop {
@@ -1301,19 +1415,32 @@ impl NvencEncoder {
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         self.maybe_adapt_preset(&mut st, elapsed_ms);
-        drop(st);
-
         if data.is_empty() {
+            drop(st);
             return Ok(());
         }
         let key = pic_type == NV_ENC_PIC_TYPE_IDR || pic_type == NV_ENC_PIC_TYPE_I;
+        let ltr = recover_slot.is_some() && !key;
+        let id = self.next_id.fetch_add(1, Relaxed);
+        if key {
+            st.ltr_slots = [None, None];
+            st.ltr_next_slot = 0;
+        } else if let Some(slot) = recover_slot {
+            // Invalidate the other slot: recovery broke the chain that may have defined it.
+            st.ltr_slots[1 - slot] = None;
+        } else if let Some(slot) = mark_slot {
+            st.ltr_slots[slot] = Some(id);
+            st.ltr_next_slot = 1 - slot;
+            st.ltr_last_mark = Instant::now();
+        }
+        drop(st);
+
         self.stats.frames.fetch_add(1, Relaxed);
         if key {
             self.stats.keyframes.fetch_add(1, Relaxed);
         }
         self.stats.times.lock().unwrap().record(now_us().saturating_sub(submit_us));
-        let id = self.next_id.fetch_add(1, Relaxed);
-        (self.out)(Encoded { data, key, capture_us: (out_ts / 10).max(0) as u64, id });
+        (self.out)(Encoded { data, key, ltr, capture_us: (out_ts / 10).max(0) as u64, id });
         Ok(())
     }
 }

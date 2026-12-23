@@ -34,7 +34,7 @@ impl Host for WinHost {
     }
 
     fn caps(&self) -> u32 {
-        legacy_caps(OS_WINDOWS)
+        let mut c = legacy_caps(OS_WINDOWS)
             | CAP_ALL_DISPLAYS
             | CAP_POWER_CTL
             | CAP_CLIP_RICH
@@ -43,6 +43,12 @@ impl Host for WinHost {
             | CAP_FEC
             | CAP_WAN_MODE
             | CAP_OPUS_AUDIO
+            | CAP_P2P_FRAME_STREAMS;
+        #[cfg(target_arch = "x86_64")]
+        {
+            c |= CAP_RIV;
+        }
+        c
     }
 
     fn primary_mac(&self) -> Option<[u8; 6]> {
@@ -220,6 +226,8 @@ impl HostSession for WinSession {
             link: self.link.clone(),
             stop: AtomicBool::new(false),
             keyframe: AtomicBool::new(false),
+            ltr_wake: AtomicBool::new(false),
+            ltr_hook: Mutex::new(None),
             fps: AtomicU32::new(30),
             kbps: AtomicU32::new(10_000),
             rate_changed: AtomicBool::new(false),
@@ -553,6 +561,8 @@ struct VideoCtl {
     link: Arc<SessionLink>,
     stop: AtomicBool,
     keyframe: AtomicBool,
+    ltr_wake: AtomicBool,
+    ltr_hook: Mutex<Option<Arc<dyn Fn(u32) -> bool + Send + Sync>>>,
     fps: AtomicU32,
     kbps: AtomicU32,
     rate_changed: AtomicBool,
@@ -602,6 +612,17 @@ impl Video for WinVideo {
 
     fn request_keyframe(&self) {
         self.0.keyframe.store(true, Relaxed);
+    }
+
+    fn recover_ltr(&self, decoded_frame_id: u32) -> bool {
+        let hook = self.0.ltr_hook.lock().unwrap().clone();
+        if let Some(f) = hook {
+            if f(decoded_frame_id) {
+                self.0.ltr_wake.store(true, Relaxed);
+                return true;
+            }
+        }
+        false
     }
 
     fn take_stats(&self) -> VideoStats {
@@ -666,12 +687,38 @@ impl Setup<'_> {
         let t1 = Instant::now();
         let mut software = cap.software;
         loop {
-            let base = base_size(cap.native, self.spec.req, self.spec.hevc, software);
-            let size = window_size(cap.native, base, viewport, 0);
+            let base = base_size(cap.native, self.spec.req, self.spec.hevc || self.spec.riv, software);
+            let mut size = window_size(cap.native, base, viewport, 0);
+            #[cfg(target_arch = "x86_64")]
+            if self.spec.riv && !software {
+                size = super::riv::clamp_riv_size(size);
+            }
             let (fps, kbps) = match rate {
                 Some((fps, kbps)) => (fps, effective_kbps(kbps, base, size)),
                 None => (self.spec.rates)(base, size),
             };
+            #[cfg(target_arch = "x86_64")]
+            if self.spec.riv && !software {
+                match Encoder::new_riv(
+                    &cap.device,
+                    size.0,
+                    size.1,
+                    fps,
+                    kbps,
+                    self.next_id.clone(),
+                    self.out.clone(),
+                    self.ctl.enc_stats.clone(),
+                ) {
+                    Ok(enc) => {
+                        self.ctl.fps.store(fps, Relaxed);
+                        self.ctl.kbps.store(kbps, Relaxed);
+                        return Ok((cap, enc, base, size, [(t1 - t0).as_millis(), t1.elapsed().as_millis()]));
+                    }
+                    Err(e) => {
+                        log(format!("RIV 编码器初始化失败，回退至常规编码器: {e:#}"));
+                    }
+                }
+            }
             let mut want_444 = self.spec.hevc && self.spec.chroma_444;
             if want_444 && !cap.can_output(DXGI_FORMAT_AYUV, size) {
                 log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
@@ -710,6 +757,7 @@ fn info_of(cap: &Capture, enc: &Encoder, base: (u32, u32), size: (u32, u32)) -> 
         base,
         size,
         hevc: enc.hevc,
+        riv: enc.riv,
         chroma_444: enc.chroma_444,
         regions: false,
         encoder: enc.name.clone(),
@@ -742,7 +790,7 @@ fn video_main(
     uulan_host_core::udp::raise_priority();
     let next_id = Arc::new(AtomicU32::new(1));
     let sender = frames.clone();
-    let out: Output = Arc::new(move |e: Encoded| sender.send_frame(e.data, e.key, e.capture_us, now_us(), e.id));
+    let out: Output = Arc::new(move |e: Encoded| sender.send_frame_ext(e.data, e.key, e.ltr, e.capture_us, now_us(), e.id));
     let setup = Setup { ctl: &ctl, spec: &spec, next_id: next_id.clone(), out };
     let (cap, enc, base, cur, ms) = match setup.open(&display, composite.as_ref(), spec.viewport, None) {
         Ok(x) => x,
@@ -759,6 +807,7 @@ fn video_main(
         ms[1]
     ));
     *ctl.info.lock().unwrap() = info_of(&cap, &enc, base, cur);
+    *ctl.ltr_hook.lock().unwrap() = enc.ltr_hook();
     let _ = init.send(Ok(()));
     let mut cap = Some(cap);
     let mut enc = Some(enc);
@@ -784,6 +833,7 @@ fn video_main(
         // for the new monitor, frame ids going on. Right after a display topology change, Desktop
         // Duplication can briefly return E_ACCESSDENIED while DWM finishes switching modes: retry.
         let prev_444 = enc.as_ref().is_some_and(|e| e.chroma_444);
+        *ctl.ltr_hook.lock().unwrap() = None;
         enc = None;
         cap = None;
         let rate = Some((ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed)));
@@ -814,6 +864,7 @@ fn video_main(
             Ok((c, e, b, s, _)) => {
                 let info = info_of(&c, &e, b, s);
                 *ctl.info.lock().unwrap() = info.clone();
+                *ctl.ltr_hook.lock().unwrap() = e.ltr_hook();
                 let changed = e.chroma_444 != prev_444;
                 cap = Some(c);
                 enc = Some(e);
@@ -847,10 +898,11 @@ fn video_loop(
     setup: &Setup,
     frames: &FrameOut,
 ) -> Result<Option<(Display, Option<displays::CompositeLayout>)>> {
-    let mut pending: Option<u64> = None;
+    let mut pending: Option<(u64, Instant)> = None;
     // The pending picture was due, but the encoder had no room for it.
     let mut pending_blocked = false;
-    let mut next_due = Instant::now();
+    let mut pacer = super::pace::Pacer::new(ctl.fps.load(Relaxed).max(1));
+    let mut retry_until: Option<Instant> = None;
     let mut cold_snapshot_tried = false;
     let mut refine_armed = false;
     let mut last_motion_submit: Option<Instant> = None;
@@ -858,44 +910,88 @@ fn video_loop(
         if let Some(sw) = ctl.switch_to.lock().unwrap().take() {
             return Ok(Some(sw));
         }
-        let (hevc, software) = enc_slot.as_ref().map_or((false, cap.software), |e| (e.hevc, e.software || cap.software));
+        let (hevc, riv, software) =
+            enc_slot.as_ref().map_or((false, false, cap.software), |e| (e.hevc, e.riv, e.software || cap.software));
         // The engine resized the stream: re-create the encoder at the new size, frame ids going on.
         let resize = ctl.resize.lock().unwrap().take();
         if let Some(r) = resize {
             let chroma_444 = enc_slot.as_ref().is_some_and(|e| e.chroma_444);
+            *ctl.ltr_hook.lock().unwrap() = None;
             *enc_slot = None; // drained and shut down: no more ids from the old size
             let first = setup.next_id.load(Relaxed);
-            let want_444 = chroma_444 && cap.can_output(DXGI_FORMAT_AYUV, r.size);
-            if chroma_444 && !want_444 {
-                log("4:4:4: the GPU can't convert the desktop to AYUV at this size, switching to 4:2:0");
-            }
-            let made = Encoder::new(
-                &cap.device,
-                cap.vendor,
-                r.size.0,
-                r.size.1,
-                r.fps,
-                r.kbps,
-                hevc,
-                want_444,
-                software,
-                setup.next_id.clone(),
-                setup.out.clone(),
-                ctl.enc_stats.clone(),
-            );
+            #[cfg(target_arch = "x86_64")]
+            let target_size = if riv { super::riv::clamp_riv_size(r.size) } else { r.size };
+            #[cfg(not(target_arch = "x86_64"))]
+            let target_size = r.size;
+            let made = {
+                #[cfg(target_arch = "x86_64")]
+                if riv {
+                    Encoder::new_riv(
+                        &cap.device,
+                        target_size.0,
+                        target_size.1,
+                        r.fps,
+                        r.kbps,
+                        setup.next_id.clone(),
+                        setup.out.clone(),
+                        ctl.enc_stats.clone(),
+                    )
+                } else {
+                    let want_444 = chroma_444 && cap.can_output(DXGI_FORMAT_AYUV, target_size);
+                    if chroma_444 && !want_444 {
+                        log("4:4:4: the GPU can't convert the desktop to AYUV at this size, switching to 4:2:0");
+                    }
+                    Encoder::new(
+                        &cap.device,
+                        cap.vendor,
+                        target_size.0,
+                        target_size.1,
+                        r.fps,
+                        r.kbps,
+                        hevc,
+                        want_444,
+                        software,
+                        setup.next_id.clone(),
+                        setup.out.clone(),
+                        ctl.enc_stats.clone(),
+                    )
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let want_444 = chroma_444 && cap.can_output(DXGI_FORMAT_AYUV, target_size);
+                    if chroma_444 && !want_444 {
+                        log("4:4:4: the GPU can't convert the desktop to AYUV at this size, switching to 4:2:0");
+                    }
+                    Encoder::new(
+                        &cap.device,
+                        cap.vendor,
+                        target_size.0,
+                        target_size.1,
+                        r.fps,
+                        r.kbps,
+                        hevc,
+                        want_444,
+                        software,
+                        setup.next_id.clone(),
+                        setup.out.clone(),
+                        ctl.enc_stats.clone(),
+                    )
+                }
+            };
             match made {
                 Ok(e) => {
                     // The engine tells the viewer the size and, if it changed, the chroma.
                     (r.announce)(first, e.chroma_444);
                     ctl.fps.store(r.fps.max(1), Relaxed);
                     ctl.kbps.store(r.kbps, Relaxed);
-                    ctl.info.lock().unwrap().size = r.size;
+                    ctl.info.lock().unwrap().size = target_size;
                     ctl.info.lock().unwrap().chroma_444 = e.chroma_444;
-                    *cur = r.size;
+                    *cur = target_size;
+                    *ctl.ltr_hook.lock().unwrap() = e.ltr_hook();
                     *enc_slot = Some(e);
                     let _ = r.done.send(Ok(()));
                     if cap.has_image() {
-                        pending = Some(now_us());
+                        pending = Some((now_us(), Instant::now()));
                         pending_blocked = false;
                     }
                 }
@@ -907,13 +1003,17 @@ fn video_loop(
         }
         let enc = enc_slot.as_ref().unwrap();
         let fps = ctl.fps.load(Relaxed).max(1);
+        pacer.set_fps(fps);
         if ctl.rate_changed.swap(false, Relaxed) {
             enc.set_rate(fps, ctl.kbps.load(Relaxed));
         }
-        let interval = Duration::from_secs_f64(1.0 / fps as f64);
+        let now_inst = Instant::now();
         let timeout = match pending {
             Some(_) => {
-                let rem = next_due.saturating_duration_since(Instant::now());
+                let mut rem = pacer.wait(now_inst);
+                if let Some(until) = retry_until {
+                    rem = rem.max(until.saturating_duration_since(now_inst));
+                }
                 if rem.is_zero() {
                     0
                 } else {
@@ -923,6 +1023,7 @@ fn video_loop(
             None => 16,
         };
         let got = cap.acquire(timeout)?;
+        let acquired_inst = Instant::now();
         ctl.desktop.fetch_add(std::mem::take(&mut cap.updates), Relaxed);
         ctl.link.secure_desktop(cap.secure_desktop);
         if let Some(t) = got {
@@ -933,7 +1034,7 @@ fn video_loop(
                 ctl.superseded.fetch_add(1, Relaxed);
                 ctl.captured.fetch_add(1, Relaxed);
             }
-            pending = Some(t);
+            pending = Some((t, acquired_inst));
             pending_blocked = false;
         } else if !cap.has_image() && !cold_snapshot_tried {
             cold_snapshot_tried = true;
@@ -942,7 +1043,7 @@ fn video_loop(
             super::desktop::follow();
             match cap.snapshot() {
                 Ok(Some(t)) => {
-                    pending = Some(t);
+                    pending = Some((t, Instant::now()));
                     log("capture: cold-start GDI snapshot captured");
                 }
                 Ok(None) => {}
@@ -951,14 +1052,17 @@ fn video_loop(
         }
         // The pointer moved over a still desktop: a new picture with it in its new place.
         if pending.is_none() && cap.pointer_moved() {
-            pending = Some(now_us());
+            pending = Some((now_us(), Instant::now()));
         }
         if ctl.keyframe.swap(false, Relaxed) {
             enc.request_keyframe();
             // A still screen produces no new frames: re-send the last picture as the keyframe.
             if pending.is_none() && cap.has_image() {
-                pending = Some(now_us());
+                pending = Some((now_us(), Instant::now()));
             }
+        }
+        if ctl.ltr_wake.swap(false, Relaxed) && pending.is_none() && cap.has_image() {
+            pending = Some((now_us(), Instant::now()));
         }
         if let Some(err) = enc.take_error() {
             return Err(anyhow::anyhow!(err));
@@ -966,24 +1070,38 @@ fn video_loop(
         if pending.is_none()
             && refine_armed
             && cap.has_image()
-            && last_motion_submit.is_some_and(|t| t.elapsed() >= Duration::from_millis(110))
+            && last_motion_submit.is_some_and(|t| t.elapsed() >= Duration::from_millis(if enc.riv { 200 } else { 110 }))
         {
-            // One extra P-frame once the desktop goes still sharpens compressed motion text.
+            // One extra P-frame (or RIV idle lossless refinement) once the desktop goes still.
             refine_armed = false;
-            pending = Some(now_us());
+            if enc.riv {
+                if enc.wait_ready(Duration::from_millis(2)) {
+                    let _ = enc.submit_riv_refinement(now_us());
+                }
+            } else {
+                pending = Some((now_us(), Instant::now()));
+            }
         }
-        if let Some(t) = pending.filter(|_| Instant::now() >= next_due) {
+        let now_submit = Instant::now();
+        let retry_ready = retry_until.is_none_or(|u| now_submit >= u);
+        if let Some((t, cap_inst)) = pending.filter(|_| retry_ready && pacer.wait(now_submit).is_zero()) {
             if let Some(delay) = frames.video_retry_delay() {
                 pending_blocked = false;
-                next_due = Instant::now() + delay;
+                retry_until = Some(Instant::now() + delay);
                 continue;
             }
+            retry_until = None;
             if !enc.wait_ready(Duration::from_millis(2)) {
                 pending_blocked = true;
             } else {
-                let started = Instant::now();
                 // No GPU video processor or encoder: the CPU converts, the software MFT encodes.
-                let converted = if enc.software { None } else { Some(cap.convert(cur.0, cur.1, enc.chroma_444)) };
+                let converted = if enc.software {
+                    None
+                } else if enc.riv {
+                    Some(cap.convert_bgra(cur.0, cur.1))
+                } else {
+                    Some(cap.convert(cur.0, cur.1, enc.chroma_444))
+                };
                 let tex = match converted {
                     None => None,
                     Some(Ok(tex)) => Some(tex),
@@ -991,8 +1109,9 @@ fn video_loop(
                     // SPS of the next keyframe) rather than ending the session.
                     Some(Err(e)) if enc.chroma_444 => {
                         log(format!("4:4:4: conversion failed ({e:#}), switching to 4:2:0"));
+                        *ctl.ltr_hook.lock().unwrap() = None;
                         *enc_slot = None;
-                        *enc_slot = Some(Encoder::new(
+                        let replacement = Encoder::new(
                             &cap.device,
                             cap.vendor,
                             cur.0,
@@ -1005,7 +1124,9 @@ fn video_loop(
                             setup.next_id.clone(),
                             setup.out.clone(),
                             ctl.enc_stats.clone(),
-                        )?);
+                        )?;
+                        *ctl.ltr_hook.lock().unwrap() = replacement.ltr_hook();
+                        *enc_slot = Some(replacement);
                         ctl.info.lock().unwrap().chroma_444 = false;
                         ctl.link.chroma(false);
                         continue;
@@ -1027,8 +1148,9 @@ fn video_loop(
                                 ctl.info.lock().unwrap().chroma_444 = false;
                                 ctl.link.chroma(false);
                             }
+                            *ctl.ltr_hook.lock().unwrap() = None;
                             *enc_slot = None;
-                            *enc_slot = Some(Encoder::new(
+                            let replacement = Encoder::new(
                                 &cap.device,
                                 cap.vendor,
                                 cur.0,
@@ -1041,7 +1163,9 @@ fn video_loop(
                                 setup.next_id.clone(),
                                 setup.out.clone(),
                                 ctl.enc_stats.clone(),
-                            )?);
+                            )?;
+                            *ctl.ltr_hook.lock().unwrap() = replacement.ltr_hook();
+                            *enc_slot = Some(replacement);
                             continue;
                         }
                     }
@@ -1054,11 +1178,9 @@ fn video_loop(
                 }
                 pending = None;
                 pending_blocked = false;
-                // Counted from the start of this picture: from its end, an encoder that works on
-                // this thread (the software one) added its own time to every interval, and the
-                // stream ran well below both the target rate and what the encoder could do.
-                let slack = (interval / 8).min(Duration::from_millis(2));
-                next_due = started + interval - slack;
+                // Anchor the pacer timeline to the picture's capture timestamp so encode time
+                // jitter does not accumulate into periodic frame skips.
+                pacer.done(cap_inst);
             }
         }
     }

@@ -10,6 +10,7 @@ pub struct Hello {
     pub fps: u32,
     pub kbps: u32,
     pub hevc: bool,
+    pub riv: bool,
     pub flags: u8,
     pub display_id: u32,
     pub password: Vec<u8>,
@@ -58,7 +59,8 @@ impl Hello {
             req: (w as u32, h as u32),
             fps: fps as u32,
             kbps,
-            hevc: codec == 1,
+            hevc: codec == CODEC_HEVC,
+            riv: codec == CODEC_RIV,
             flags,
             display_id,
             password,
@@ -77,7 +79,7 @@ impl Hello {
         // Full chroma comes in tiered atlases: an older viewer can't take them.
         let full = if self.flags & F_CHROMA_444 != 0 { CAP_TIERS | CAP_444 } else { 0 };
         let needed = CAP_REGIONS | full;
-        if asked & needed != needed || !self.hevc || caps & CAP_HEVC_REGIONS == 0 {
+        if asked & needed != needed || !self.hevc || self.riv || caps & CAP_HEVC_REGIONS == 0 {
             return 0;
         }
         let dual = if asked & CAP_TIERS != 0 { CAP_DUAL_ATLAS } else { 0 };
@@ -92,7 +94,7 @@ impl Hello {
             .u16(self.req.1 as u16)
             .u16(self.fps as u16)
             .u32(self.kbps)
-            .u8(self.hevc as u8)
+            .u8(if self.riv { CODEC_RIV } else if self.hevc { CODEC_HEVC } else { CODEC_H264 })
             .u8(self.flags)
             .u32(self.display_id)
             .u16(self.password.len() as u16)
@@ -140,6 +142,7 @@ pub struct HelloAck {
     pub fps: u32,
     pub kbps: u32,
     pub hevc: bool,
+    pub riv: bool,
     pub granted: u8,
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
@@ -160,7 +163,7 @@ impl HelloAck {
             .u16(self.size.1 as u16)
             .u16(self.fps as u16)
             .u32(self.kbps)
-            .u8(self.hevc as u8)
+            .u8(if self.riv { CODEC_RIV } else if self.hevc { CODEC_HEVC } else { CODEC_H264 })
             .u8(self.granted)
             .u32(self.display_id);
         write_displays(&mut w, &self.displays);
@@ -204,6 +207,7 @@ mod tests {
             fps: 60,
             kbps: 50_000,
             hevc: true,
+            riv: false,
             flags: F_AUDIO | F_CLIPBOARD,
             display_id: 7,
             password: b"pw".to_vec(),
@@ -247,6 +251,10 @@ mod tests {
         v[0] = 9;
         assert_eq!(Hello::parse(&v), Err(HelloError::Version(9)));
         assert_eq!(Hello::parse(&h.encode()[..10]), Err(HelloError::Malformed));
+        // RIV codec round-trips and never grants legacy HEVC region updates.
+        let riv = Hello { hevc: false, riv: true, stream: Some(CAP_REGIONS | CAP_TIERS), ..h };
+        assert_eq!(Hello::parse(&riv.encode()), Ok(riv.clone()));
+        assert_eq!(riv.grant_stream(CAP_HEVC_REGIONS | CAP_RIV), 0);
     }
 
     #[test]

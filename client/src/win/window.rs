@@ -707,6 +707,7 @@ impl Ui {
             frames,
             video: (info.width, info.height),
             hevc: info.hevc,
+            riv: info.riv,
             regions: info.regions,
             chroma_444: info.chroma_444,
             dual_atlas: info.dual_atlas,
@@ -788,7 +789,11 @@ impl Ui {
                 super::d3d11va::describe_444()
             ));
         }
-        if params.chroma_444 && req.hevc_available && req.settings.codec != crate::config::CodecPref::H264 {
+        if params.riv {
+            params.hevc = false;
+            params.chroma_444 = false;
+            params.regions = false;
+        } else if params.chroma_444 && req.hevc_available && req.settings.codec != crate::config::CodecPref::H264 {
             params.hevc = true;
         }
         if !params.hevc {
@@ -1865,7 +1870,7 @@ impl Ui {
         c.stats.direct_path.store(self.tunnel.as_ref().is_some_and(|t| t.is_direct()), Relaxed);
         let s = c.stats.take();
         let i = &c.info;
-        let codec = session_ui::codec_name(i.hevc, i.chroma_444, i.regions);
+        let codec = session_ui::codec_name_ext(i.hevc, i.riv, i.chroma_444, i.regions);
         let ss = self.shared.stream_size.load(Relaxed);
         let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
         let mbps = s.bytes as f64 * 8.0 / 1e6;

@@ -25,6 +25,16 @@ fn local(port: u16) -> SocketAddr {
     (Ipv4Addr::LOCALHOST, port).into()
 }
 
+fn video_payload_size(flags: u8) -> usize {
+    if flags & VIDEO_F_TINY != 0 {
+        TINY_PAYLOAD
+    } else if flags & VIDEO_F_SMALL != 0 {
+        SMALL_PAYLOAD
+    } else {
+        MAX_PAYLOAD
+    }
+}
+
 pub fn generate_secret_key() -> String {
     hex::encode(SecretKey::generate().to_bytes())
 }

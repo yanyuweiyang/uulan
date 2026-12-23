@@ -7348,6 +7348,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "riv-core"
+version = "0.1.2"
+source = "git+https://github.com/sqlpxc/riv?tag=v0.1.2#4616dbd5a88e6757ab8cb65ccb46cfa6117724e5"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "rayon-core",
+]
+
+[[package]]
+name = "riv-gpu"
+version = "0.1.2"
+source = "git+https://github.com/sqlpxc/riv?tag=v0.1.2#4616dbd5a88e6757ab8cb65ccb46cfa6117724e5"
+dependencies = [
+ "anyhow",
+ "libloading",
+ "riv-hybrid",
+ "rusty_nvenc",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "riv-hybrid"
+version = "0.1.2"
+source = "git+https://github.com/sqlpxc/riv?tag=v0.1.2#4616dbd5a88e6757ab8cb65ccb46cfa6117724e5"
+dependencies = [
+ "crc32fast",
+ "rayon-core",
+ "riv-core",
+]
+
+[[package]]
 name = "ropey"
 version = "2.0.0-beta.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7596,6 +7628,12 @@ dependencies = [
  "tempfile",
  "wait-timeout",
 ]
+
+[[package]]
+name = "rusty_nvenc"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a98f4354d89d64eb0892afee32bc06edf1945b6ef1ca0a0e846c3eef457902b8"
 
 [[package]]
 name = "ryu"
@@ -9102,9 +9140,11 @@ dependencies = [
 
 [[package]]
 name = "uulan"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
+ "riv-gpu",
+ "riv-hybrid",
  "serde",
  "serde_json",
  "socket2 0.5.10",
@@ -9113,12 +9153,13 @@ dependencies = [
  "uulan-p2p",
  "uulan-ui",
  "windows 0.58.0",
+ "windows 0.62.2",
  "windows-core 0.58.0",
 ]
 
 [[package]]
 name = "uulan-core"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -9136,7 +9177,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-host-core"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "libc",
@@ -9158,7 +9199,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-p2p"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -9171,7 +9212,7 @@ dependencies = [
 
 [[package]]
 name = "uulan-ui"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "anyhow",
  "chrono",

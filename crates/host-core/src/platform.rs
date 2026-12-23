@@ -145,6 +145,7 @@ pub struct VideoSpec {
     /// The viewer's window: start at its size.
     pub viewport: Option<(u32, u32)>,
     pub hevc: bool,
+    pub riv: bool,
     pub chroma_444: bool,
     pub cursor_in_video: bool,
     /// The viewer gets audio: a platform that captures it with the video starts it here
@@ -168,6 +169,7 @@ pub struct VideoInfo {
     /// The stream's size now.
     pub size: (u32, u32),
     pub hevc: bool,
+    pub riv: bool,
     pub chroma_444: bool,
     /// Sending HEVC region updates.
     pub regions: bool,
@@ -208,6 +210,11 @@ pub trait Video: Send + Sync {
     /// size is sent, calls `announce(first frame id, 4:4:4)`: the viewer must hear first.
     fn resize(&self, size: (u32, u32), fps: u32, kbps: u32, announce: Box<dyn FnOnce(u32, bool) + Send>) -> anyhow::Result<()>;
     fn request_keyframe(&self);
+    /// Attempts to recover from a loss after `decoded_frame_id` using a Long-Term Reference (LTR)
+    /// P-frame instead of a full IDR keyframe. Returns `true` if the encoder accepted LTR recovery.
+    fn recover_ltr(&self, _decoded_frame_id: u32) -> bool {
+        false
+    }
     fn take_stats(&self) -> VideoStats;
     fn stop(&self);
 }

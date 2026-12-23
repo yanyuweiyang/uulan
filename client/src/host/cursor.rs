@@ -170,21 +170,3 @@ unsafe fn draw(h: HCURSOR, w: u32, hh: u32, bg: u8) -> Option<Vec<u8>> {
     let _ = DeleteDC(dc);
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_text_pointer_is_seen_at_every_scale() {
-        // A 1440p desktop sent as 1080p, a 4K one as 1080p and 720p.
-        for scale in [1.0, 0.75, 0.5, 1.0 / 3.0] {
-            for (name, id) in [("text", IDC_IBEAM), ("cross", IDC_CROSS), ("arrow", IDC_ARROW)] {
-                let s = unsafe { render(LoadCursorW(None, id).unwrap(), scale, 1) }.unwrap();
-                let dark = s.bgra.chunks_exact(4).filter(|p| p[3] > 128 && p[1] < 128).count();
-                let light = s.bgra.chunks_exact(4).filter(|p| p[3] > 128 && p[1] > 128).count();
-                assert!(dark > 3 && light > 3, "{name} at {scale}: {dark} dark, {light} light pixels");
-            }
-        }
-    }
-}

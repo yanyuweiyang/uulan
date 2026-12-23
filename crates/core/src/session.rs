@@ -267,8 +267,8 @@ impl SessionRequest {
             if s.codec == crate::config::CodecPref::Auto {
                 p.hevc = self.hevc_available && (s.chroma_444 || s.regions() || w as u64 * h as u64 > 2560 * 1600);
             }
-            p.regions = s.regions() && p.hevc;
-            p.chroma_444 = s.chroma_444 && p.hevc;
+            p.regions = !p.riv && s.regions() && p.hevc;
+            p.chroma_444 = !p.riv && s.chroma_444 && p.hevc;
         }
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;
@@ -422,6 +422,7 @@ mod tests {
             fps: 60,
             bitrate_kbps: 20_000,
             hevc: false,
+            riv: false,
             chroma_444: false,
             cursor_in_video: false,
             audio: false,

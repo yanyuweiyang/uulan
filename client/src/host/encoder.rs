@@ -28,6 +28,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 pub struct Encoded {
     pub data: Vec<u8>,
     pub key: bool,
+    pub ltr: bool,
     pub capture_us: u64,
     pub id: u32,
 }
@@ -78,6 +79,8 @@ struct Inner {
 enum Backend {
     Nvenc(Worker<super::nvenc::NvencEncoder, ID3D11Texture2D>),
     Qsv(Worker<super::qsv::QsvEncoder, ID3D11Texture2D>),
+    #[cfg(target_arch = "x86_64")]
+    Riv(super::riv::RivEncoder),
     Mft(MftEncoder),
     Soft(SoftEncoder),
 }
@@ -113,6 +116,7 @@ pub struct Encoder {
     pub width: u32,
     pub height: u32,
     pub hevc: bool,
+    pub riv: bool,
     pub chroma_444: bool,
     /// The software encoder: give it `submit_nv12` pictures from Capture::convert_cpu.
     pub software: bool,
@@ -400,6 +404,7 @@ impl Encoder {
                         width: w,
                         height: h,
                         hevc,
+                        riv: false,
                         chroma_444,
                         software: false,
                         name,
@@ -448,6 +453,7 @@ impl Encoder {
                                 width: w,
                                 height: h,
                                 hevc,
+                                riv: false,
                                 chroma_444: false,
                                 software: false,
                                 name,
@@ -532,6 +538,7 @@ impl Encoder {
                     width: w,
                     height: h,
                     hevc: false,
+                    riv: false,
                     chroma_444: false,
                     software: true,
                     name,
@@ -603,6 +610,7 @@ impl Encoder {
             width: w,
             height: h,
             hevc,
+            riv: false,
             chroma_444: false,
             software: false,
             name,
@@ -617,11 +625,38 @@ impl Encoder {
         Ok(enc)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub fn new_riv(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        fps: u32,
+        kbps: u32,
+        next_id: Arc<AtomicU32>,
+        out: Output,
+        stats: Arc<EncStats>,
+    ) -> Result<Self> {
+        let riv = super::riv::RivEncoder::new(device, width, height, fps, kbps, next_id, out, stats)?;
+        let name = riv.name.clone();
+        Ok(Encoder {
+            backend: Backend::Riv(riv),
+            width,
+            height,
+            hevc: false,
+            riv: true,
+            chroma_444: false,
+            software: false,
+            name,
+        })
+    }
+
     /// Waits until the encoder asks for a frame.
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
             Backend::Nvenc(n) => n.wait_ready(d),
             Backend::Qsv(q) => q.wait_ready(d),
+            #[cfg(target_arch = "x86_64")]
+            Backend::Riv(r) => r.wait_ready(d),
             Backend::Soft(_) => true,
             Backend::Mft(m) => {
                 if m.inner.failed.lock().unwrap().is_some() {
@@ -664,8 +699,21 @@ impl Encoder {
         match &self.backend {
             Backend::Nvenc(n) => n.enc.request_keyframe(),
             Backend::Qsv(q) => q.enc.request_keyframe(),
+            #[cfg(target_arch = "x86_64")]
+            Backend::Riv(r) => r.request_keyframe(),
             Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
             Backend::Soft(s) => s.force_key.store(true, Relaxed),
+        }
+    }
+
+    /// Returns a thread-safe hook for LTR recovery if this encoder supports it (NVENC H.264).
+    pub fn ltr_hook(&self) -> Option<Arc<dyn Fn(u32) -> bool + Send + Sync>> {
+        match &self.backend {
+            Backend::Nvenc(n) if !n.enc.hevc => {
+                let enc = n.enc.clone();
+                Some(Arc::new(move |decoded| enc.recover_ltr(decoded)))
+            }
+            _ => None,
         }
     }
 
@@ -674,6 +722,8 @@ impl Encoder {
         match &self.backend {
             Backend::Nvenc(n) => n.enc.set_rate(fps, kbps),
             Backend::Qsv(q) => q.enc.set_rate(fps, kbps),
+            #[cfg(target_arch = "x86_64")]
+            Backend::Riv(r) => r.set_rate(fps, kbps),
             Backend::Mft(m) => {
                 m.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
                 if let Some(c) = &m.inner.codec {
@@ -704,10 +754,23 @@ impl Encoder {
         }
     }
 
+    /// Triggers one idle lossless refinement pass on RIV without re-copying the desktop texture.
+    pub fn submit_riv_refinement(&self, capture_us: u64) -> Result<bool> {
+        #[cfg(target_arch = "x86_64")]
+        if let Backend::Riv(r) = &self.backend {
+            r.submit_refinement(capture_us)?;
+            return Ok(true);
+        }
+        let _ = capture_us;
+        Ok(false)
+    }
+
     pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
         let inner = match &self.backend {
             Backend::Nvenc(n) => return n.submit(tex, capture_us),
             Backend::Qsv(q) => return q.submit(tex, capture_us),
+            #[cfg(target_arch = "x86_64")]
+            Backend::Riv(r) => return r.submit(tex, capture_us),
             Backend::Mft(m) => &m.inner,
             Backend::Soft(_) => bail!("the software encoder takes NV12 pictures in memory"),
         };
@@ -964,7 +1027,7 @@ impl SoftEncoder {
             }
             self.stats.times.lock().unwrap().record(now_us().saturating_sub(started));
             let id = self.next_id.fetch_add(1, Relaxed);
-            (self.out)(Encoded { data, key, capture_us: (t / 10).max(0) as u64, id });
+            (self.out)(Encoded { data, key, ltr: false, capture_us: (t / 10).max(0) as u64, id });
         }
         Ok(())
     }
@@ -1049,7 +1112,7 @@ impl Inner {
             self.stats.times.lock().unwrap().record(done.saturating_sub(us));
         }
         let id = self.next_id.fetch_add(1, Relaxed);
-        (self.out)(Encoded { data, key, capture_us: (t / 10).max(0) as u64, id });
+        (self.out)(Encoded { data, key, ltr: false, capture_us: (t / 10).max(0) as u64, id });
         Ok(())
     }
 }

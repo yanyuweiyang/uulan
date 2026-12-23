@@ -141,6 +141,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                     "auto" => CodecPref::Auto,
                     "h264" | "avc" => CodecPref::H264,
                     "hevc" | "h265" => CodecPref::Hevc,
+                    "riv" => CodecPref::Riv,
                     // HEVC region updates (a Windows viewer of a Mac host).
                     name @ ("hevc-regions" | "hevc-regions-444") => {
                         s.hevc_regions = true;
@@ -494,11 +495,12 @@ fn run_cli(cli: Cli) -> Result<()> {
         eprintln!(
             "connected to {}: {} {}x{}@{} {} kbps, audio {}, clipboard {}",
             i.host_name,
-            match (i.hevc, i.chroma_444, i.regions) {
-                (true, true, true) => "HEVC 4:4:4 regions",
-                (true, false, true) => "HEVC regions",
-                (true, true, false) => "HEVC 4:4:4",
-                (true, false, false) => "HEVC",
+            match (i.riv, i.hevc, i.chroma_444, i.regions) {
+                (true, _, _, _) => "RIV",
+                (false, true, true, true) => "HEVC 4:4:4 regions",
+                (false, true, false, true) => "HEVC regions",
+                (false, true, true, false) => "HEVC 4:4:4",
+                (false, true, false, false) => "HEVC",
                 _ => "H.264",
             },
             i.width,

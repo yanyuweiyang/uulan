@@ -26,6 +26,7 @@ pub enum Keep {
     Surface,
     Mf(IMFSample),
     Va(Arc<()>),
+    Shared(Arc<Decoded>),
 }
 
 pub struct Decoder {

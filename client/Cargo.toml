@@ -1,6 +1,6 @@
 [package]
 name = "uulan"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/jizizr/uulan"
@@ -21,6 +21,14 @@ uulan-core = { path = "../crates/core", features = ["pictures"] }
 uulan-p2p = { path = "../crates/p2p" }
 uulan-host-core = { path = "../crates/host-core" }
 uulan-ui = { path = "../crates/ui" }
+riv-hybrid = { git = "https://github.com/sqlpxc/riv", tag = "v0.1.2" }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+riv-gpu = { git = "https://github.com/sqlpxc/riv", tag = "v0.1.2" }
+windows-riv = { package = "windows", version = "0.62.2", features = [
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # For #[implement] (COM objects: the clipboard's virtual files).

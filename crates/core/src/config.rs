@@ -126,16 +126,18 @@ pub enum CodecPref {
     Auto,
     H264,
     Hevc,
+    Riv,
 }
 
 impl CodecPref {
-    pub const ALL: [CodecPref; 3] = [CodecPref::Auto, CodecPref::H264, CodecPref::Hevc];
+    pub const ALL: [CodecPref; 4] = [CodecPref::Auto, CodecPref::H264, CodecPref::Hevc, CodecPref::Riv];
 
     pub fn id(self) -> &'static str {
         match self {
             CodecPref::Auto => "Auto",
             CodecPref::H264 => "H264",
             CodecPref::Hevc => "Hevc",
+            CodecPref::Riv => "Riv",
         }
     }
 
@@ -144,6 +146,7 @@ impl CodecPref {
             CodecPref::Auto => "自动",
             CodecPref::H264 => "H.264",
             CodecPref::Hevc => "HEVC (H.265)",
+            CodecPref::Riv => "RIV（无损混合）",
         }
     }
 }
@@ -396,7 +399,7 @@ impl Settings {
     /// otherwise: lowest latency and decodes everywhere.
     pub fn use_hevc(&self, size: (u32, u32), hevc_available: bool) -> bool {
         match self.codec {
-            CodecPref::H264 => false,
+            CodecPref::H264 | CodecPref::Riv => false,
             CodecPref::Hevc => true,
             CodecPref::Auto => {
                 hevc_available && (self.chroma_444 || self.regions() || size.0 as u64 * size.1 as u64 > 2560 * 1600)
@@ -417,7 +420,8 @@ impl Settings {
     pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
         let (w, h) = self.resolution.request();
         let size = self.resolution.estimate(native);
-        let hevc = self.use_hevc(size, hevc_available);
+        let riv = self.codec == CodecPref::Riv;
+        let hevc = !riv && self.use_hevc(size, hevc_available);
         Params {
             wan: false,
             width: w,
@@ -425,7 +429,8 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,
-            chroma_444: self.chroma_444 && hevc,
+            riv,
+            chroma_444: !riv && self.chroma_444 && hevc,
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -434,7 +439,7 @@ impl Settings {
             swap_ctrl_cmd: self.swap_ctrl_cmd,
             viewport: None,
             screen: None,
-            regions: self.regions() && hevc,
+            regions: !riv && self.regions() && hevc,
         }
     }
 }

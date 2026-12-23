@@ -4,8 +4,9 @@ use std::{
     net::{TcpStream as Tcp, UdpSocket as Udp},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Barrier,
     },
+    thread,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use uulan_core::net::{read_msg, write_msg};
@@ -182,4 +183,182 @@ fn reconnect_after_closing_old_udp_keeps_forwarding() {
     receiver2.send_to(&payload2, proxy2).unwrap();
     let (n, _) = receiver2.recv_from(&mut buf).unwrap();
     assert_eq!(&buf[..n], payload2);
+}
+
+#[test]
+fn viewer_reconnects_after_the_quic_connection_is_closed() {
+    let f = Fixture::new();
+    assert!(f.viewer.path().is_some());
+
+    f.viewer.close_connection_for_test();
+    assert!(f.viewer.path().is_none());
+
+    let mut control = f.stream();
+    write_msg(&mut control, T_HELLO, &[42]).unwrap();
+    assert_eq!(read_msg(&mut control).unwrap().0, T_CURSOR_SET);
+    let (ty, body) = read_msg(&mut control).unwrap();
+    assert_eq!((ty, body[0]), (T_HELLO_ACK, 0));
+    assert!(f.viewer.path().is_some());
+}
+
+#[test]
+fn viewer_reconnects_concurrent_streams_after_the_quic_connection_is_closed() {
+    const CLIENTS: usize = 8;
+    let f = Fixture::new();
+    f.viewer.close_connection_for_test();
+
+    let ready = Arc::new(Barrier::new(CLIENTS));
+    thread::scope(|scope| {
+        let mut clients = Vec::with_capacity(CLIENTS);
+        for _ in 0..CLIENTS {
+            let f = &f;
+            let ready = ready.clone();
+            clients.push(scope.spawn(move || {
+                ready.wait();
+                let mut control = f.stream();
+                write_msg(&mut control, T_HELLO, &[42]).unwrap();
+                assert_eq!(read_msg(&mut control).unwrap().0, T_CURSOR_SET);
+                let (ty, body) = read_msg(&mut control).unwrap();
+                assert_eq!((ty, body[0]), (T_HELLO_ACK, 0));
+            }));
+        }
+        for client in clients {
+            client.join().unwrap();
+        }
+    });
+
+    assert!(f.viewer.path().is_some());
+    assert_eq!(f.attempts.load(Ordering::SeqCst), CLIENTS);
+}
+
+#[test]
+fn hello_ext_flags_detects_p2p_frame_streams() {
+    let mut w = Writer::with_capacity(64);
+    w.u8(T_HELLO)
+        .u16(VERSION)
+        .u16(1920)
+        .u16(1080)
+        .u16(60)
+        .u32(20_000)
+        .u8(CODEC_HEVC)
+        .u8(0)
+        .u32(0)
+        .u16(2)
+        .bytes(b"pw")
+        .u16(0)
+        .u16(0)
+        .u16(0)
+        .u16(0)
+        .u16(0)
+        .u32(0)
+        .u32(EXT_CAPS_VIEWER);
+    assert!(host::hello_wants_frame_streams(&w.0));
+    assert!(!host::hello_wants_frame_streams(&[T_HELLO, 42]));
+}
+
+#[test]
+fn p2p_video_uses_per_frame_uni_streams_and_reassembles_fragments() {
+    let server = Worker::new().unwrap();
+    let remote = server.rt().block_on(async move {
+        let listener = TcpListener::bind(local(0)).await.unwrap();
+        let tcp = listener.local_addr().unwrap().port();
+        let udp = UdpSocket::bind(local(0)).await.unwrap();
+        let port = udp.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (_, addr) = udp.recv_from(&mut buf).await.unwrap(); // U_HELLO
+            // Send a 3-fragment U_VIDEO keyframe (2500 bytes at TINY_PAYLOAD = 1024).
+            let payload: Vec<u8> = (0..2500usize).map(|i| (i * 31 + 7) as u8).collect();
+            let count = payload.len().div_ceil(TINY_PAYLOAD) as u16;
+            for (idx, chunk) in payload.chunks(TINY_PAYLOAD).enumerate() {
+                let mut pkt = Vec::with_capacity(24 + chunk.len());
+                pkt.extend_from_slice(&MAGIC.to_le_bytes());
+                pkt.push(U_VIDEO);
+                pkt.push(VIDEO_F_KEY | VIDEO_F_TINY);
+                pkt.extend_from_slice(&TOKEN.to_le_bytes());
+                pkt.extend_from_slice(&1u32.to_le_bytes());
+                pkt.extend_from_slice(&(idx as u16).to_le_bytes());
+                pkt.extend_from_slice(&count.to_le_bytes());
+                pkt.extend_from_slice(&123456u64.to_le_bytes());
+                pkt.extend_from_slice(chunk);
+                udp.send_to(&pkt, addr).await.unwrap();
+            }
+        });
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let first = read_frame(&mut s).await.unwrap();
+            assert_eq!(first[0], T_HELLO);
+            let mut reply = vec![T_HELLO_ACK, 0];
+            reply.extend_from_slice(&TOKEN.to_le_bytes());
+            reply.extend_from_slice(&port.to_le_bytes());
+            write_frame(&mut s, &reply).await.unwrap();
+            let mut b = [0];
+            let _ = s.read(&mut b).await;
+        });
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let addr = endpoint.addr();
+        tokio::spawn(host::accept(endpoint, Default::default(), tcp, port));
+        addr
+    });
+    let worker = Worker::new().unwrap();
+    let endpoint = worker
+        .rt()
+        .block_on(
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .bind(),
+        )
+        .unwrap();
+    let viewer = P2pViewerTunnel::start(worker, endpoint, remote).unwrap();
+
+    let mut control = Tcp::connect(viewer.tcp_addr()).unwrap();
+    control.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let mut hello = Writer::with_capacity(64);
+    hello
+        .u16(VERSION)
+        .u16(1920)
+        .u16(1080)
+        .u16(60)
+        .u32(20_000)
+        .u8(CODEC_HEVC)
+        .u8(0)
+        .u32(0)
+        .u16(2)
+        .bytes(b"pw")
+        .u16(0)
+        .u16(0)
+        .u16(0)
+        .u16(0)
+        .u16(0)
+        .u32(0)
+        .u32(EXT_CAPS_VIEWER);
+    write_msg(&mut control, T_HELLO, &hello.0).unwrap();
+    let (ty, body) = read_msg(&mut control).unwrap();
+    assert_eq!((ty, body[0]), (T_HELLO_ACK, 0));
+    let proxy = local(u16::from_le_bytes(body[5..7].try_into().unwrap()));
+
+    let receiver = Udp::bind(local(0)).unwrap();
+    receiver.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    receiver.send_to(&packet(U_HELLO), proxy).unwrap();
+
+    let mut chunks: Vec<Option<Vec<u8>>> = vec![None; 3];
+    let mut buf = [0u8; 2048];
+    for _ in 0..3 {
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(buf[2], U_VIDEO);
+        assert_eq!(buf[3], VIDEO_F_KEY | VIDEO_F_TINY);
+        let fid = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let idx = u16::from_le_bytes(buf[12..14].try_into().unwrap()) as usize;
+        let cnt = u16::from_le_bytes(buf[14..16].try_into().unwrap());
+        assert_eq!((fid, cnt), (1, 3));
+        chunks[idx] = Some(buf[24..n].to_vec());
+    }
+    let got: Vec<u8> = chunks.into_iter().flat_map(|c| c.unwrap()).collect();
+    let expected: Vec<u8> = (0..2500usize).map(|i| (i * 31 + 7) as u8).collect();
+    assert_eq!(got, expected);
 }

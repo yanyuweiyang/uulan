@@ -1656,6 +1656,48 @@ impl Capture {
         }
     }
 
+    /// Converts (or directly returns) the newest desktop image as `B8G8R8A8_UNORM` of `w`×`h` for RIV.
+    pub fn convert_bgra(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+        unsafe {
+            let (sw, sh) = self.src.as_ref().map(|s| (s.1, s.2)).ok_or_else(|| anyhow!("no desktop image yet"))?;
+            self.update_pointer(w, h);
+            let bgra = self.src_format == DXGI_FORMAT_B8G8R8A8_UNORM
+                || self.src_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            if bgra && !self.src_rotated && sw == w && sh == h {
+                return Ok(self.src.as_ref().unwrap().0.clone());
+            }
+            let vctx = self.video.as_ref().map(|v| v.1.clone()).ok_or_else(|| anyhow!("no GPU video processor"))?;
+            let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            let rotated = self.src_rotated;
+            if self.vp.as_ref().map(|v| (v.in_size, v.out_size, v.format, v.rotated))
+                != Some(((sw, sh), (w, h), format, rotated))
+            {
+                self.vp = None;
+                self.vp = Some(self.make_vp((sw, sh), (w, h), format, rotated)?);
+            }
+            let vp = self.vp.as_mut().unwrap();
+            let (tex, view) = vp.outs[vp.next].clone();
+            vp.next = (vp.next + 1) % vp.outs.len();
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: ManuallyDrop::new(Some(vp.input.clone())),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            };
+            let r = vctx.VideoProcessorBlt(&vp.vp, &view, 0, std::slice::from_ref(&stream));
+            ManuallyDrop::drop(&mut stream.pInputSurface);
+            r.context("VideoProcessorBlt (BGRA)")?;
+            Ok(tex)
+        }
+    }
+
     /// Converts the newest desktop image to NV12 or AYUV (`chroma_444`) of `w`×`h` for the encoder.
     pub fn convert(&mut self, w: u32, h: u32, chroma_444: bool) -> Result<ID3D11Texture2D> {
         unsafe {
@@ -1747,6 +1789,7 @@ impl Capture {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
         };
+        let is_bgra = format == DXGI_FORMAT_B8G8R8A8_UNORM;
         for _ in 0..RING {
             let mut td = D3D11_TEXTURE2D_DESC {
                 Width: out_size.0,
@@ -1756,7 +1799,11 @@ impl Capture {
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                BindFlags: if is_bgra {
+                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32
+                } else {
+                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32
+                },
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
@@ -1778,11 +1825,16 @@ impl Capture {
         v.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
         if let Ok(v1) = v.cast::<ID3D11VideoContext1>() {
             v1.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            v1.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            let out_cs = if is_bgra {
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+            } else {
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+            };
+            v1.VideoProcessorSetOutputColorSpace1(&vp, out_cs);
         } else {
-            // Input: full-range RGB. Output: YCbCr_Matrix = BT.709 (bit 2), Nominal_Range = 16-235 (bits 4-5 = 1).
+            // Input: full-range RGB. Output: full-range RGB for BGRA, else BT.709 limited YCbCr.
             let stream = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
-            let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) };
+            let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: if is_bgra { 0 } else { (1 << 2) | (1 << 4) } };
             v.VideoProcessorSetStreamColorSpace(&vp, 0, &stream);
             v.VideoProcessorSetOutputColorSpace(&vp, &output);
         }

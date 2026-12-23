@@ -14,6 +14,8 @@ pub const VIDEO_F_KEY: u8 = 1 << 0;
 pub const VIDEO_F_SMALL: u8 = 1 << 1;
 pub const VIDEO_F_REGION: u8 = 1 << 2;
 pub const VIDEO_F_TINY: u8 = 1 << 3;
+/// H.264 LTR recovery P-frame: clears receiver skip-until-key without flushing the decoder DPB.
+pub const VIDEO_F_LTR: u8 = 1 << 4;
 pub const AUDIO_F_OPUS: u8 = 1 << 0;
 
 // TCP
@@ -283,6 +285,10 @@ pub const CAP_STREAM_RESIZE: u32 = 1 << 9;
 pub const CAP_HEVC_REGIONS: u32 = 1 << 10;
 // Local Windows/cross-crate extensions occupy the high half of `caps` (and the trailing `ext_flags`
 // u32 on T_HELLO) so bits 0..=15 remain reserved for upstream v1.0.0+ capabilities.
+pub const CODEC_H264: u8 = 0;
+pub const CODEC_HEVC: u8 = 1;
+pub const CODEC_RIV: u8 = 2;
+
 pub const CAP_ALL_DISPLAYS: u32 = 1 << 16;
 pub const CAP_POWER_CTL: u32 = 1 << 17;
 pub const CAP_CLIP_RICH: u32 = 1 << 18;
@@ -291,8 +297,11 @@ pub const CAP_HOST_HUD: u32 = 1 << 20;
 pub const CAP_FEC: u32 = 1 << 21;
 pub const CAP_OPUS_AUDIO: u32 = 1 << 22;
 pub const CAP_WAN_MODE: u32 = 1 << 23;
+pub const CAP_RIV: u32 = 1 << 24;
+/// P2P bridge sends each video frame on its own QUIC unidirectional stream (with RESET_STREAM on stale frames).
+pub const CAP_P2P_FRAME_STREAMS: u32 = 1 << 25;
 pub const EXT_CAPS_VIEWER: u32 =
-    CAP_ALL_DISPLAYS | CAP_POWER_CTL | CAP_CLIP_RICH | CAP_FILE_MGMT | CAP_HOST_HUD | CAP_FEC;
+    CAP_ALL_DISPLAYS | CAP_POWER_CTL | CAP_CLIP_RICH | CAP_FILE_MGMT | CAP_HOST_HUD | CAP_FEC | CAP_RIV | CAP_P2P_FRAME_STREAMS;
 
 /// What a host that sends no capability field can do.
 pub fn legacy_caps(host_os: u8) -> u32 {

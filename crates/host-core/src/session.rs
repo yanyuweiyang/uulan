@@ -50,6 +50,20 @@ impl FrameOut {
         self.udp.send_frame(data, flags, capture_us, encode_done_us, frame_id, self.token);
     }
 
+    /// One access unit that may be an H.264 LTR recovery P-frame (`ltr = true`).
+    pub fn send_frame_ext(
+        &self,
+        data: Vec<u8>,
+        key: bool,
+        ltr: bool,
+        capture_us: u64,
+        encode_done_us: u64,
+        frame_id: u32,
+    ) {
+        let flags = if key { VIDEO_F_KEY } else { 0 } | if ltr { VIDEO_F_LTR } else { 0 };
+        self.udp.send_frame(data, flags, capture_us, encode_done_us, frame_id, self.token);
+    }
+
     /// A region packet (`regions::RegionCoder::finish`; only once `VideoSpec::regions` is set).
     pub fn send_region(&self, data: Vec<u8>, capture_us: u64, encode_done_us: u64, frame_id: u32) {
         self.udp.send_frame(data, VIDEO_F_REGION, capture_us, encode_done_us, frame_id, self.token);
@@ -112,6 +126,35 @@ enum Cmd {
 }
 
 /// The session as the platform's adapters reach it: messages to the viewer and events.
+/// Requires two confirmations for the same lost point before forcing a large IDR keyframe
+/// (ported from `airhand`'s `refs::KeyframeGate`), avoiding giant IDRs while a fast repair is
+/// already on the wire.
+#[derive(Default)]
+struct KeyframeGate {
+    first: Option<(u32, u64)>,
+}
+
+impl KeyframeGate {
+    const REPEAT_MIN_US: u64 = 50_000;
+    const TTL_US: u64 = 5_000_000;
+
+    fn confirm(&mut self, decoded: u32, now: u64) -> bool {
+        match self.first {
+            Some((d, at)) if d == decoded && now.saturating_sub(at) < Self::TTL_US => {
+                let ok = now.saturating_sub(at) >= Self::REPEAT_MIN_US;
+                if ok {
+                    self.first = None;
+                }
+                ok
+            }
+            _ => {
+                self.first = Some((decoded, now));
+                false
+            }
+        }
+    }
+}
+
 pub struct SessionLink {
     token: u32,
     ext_flags: AtomicU32,
@@ -119,6 +162,7 @@ pub struct SessionLink {
     hello_sent: AtomicBool,
     stopped: AtomicBool,
     last_keyframe_us: AtomicU64,
+    kf_gate: Mutex<KeyframeGate>,
     video: Mutex<Option<Arc<dyn Video>>>,
     cursor_scale: AtomicU32,
     secure_desktop: AtomicBool,
@@ -136,6 +180,7 @@ impl SessionLink {
             hello_sent: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             last_keyframe_us: AtomicU64::new(0),
+            kf_gate: Mutex::new(KeyframeGate::default()),
             video: Mutex::new(None),
             cursor_scale: AtomicU32::new(1f32.to_bits()),
             secure_desktop: AtomicBool::new(false),
@@ -168,16 +213,34 @@ impl SessionLink {
     /// A keyframe for the viewer; at most one forced keyframe per 400 ms (they are large, and
     /// on a lossy link back-to-back ones pile up and make the loss worse).
     pub fn request_keyframe(&self) {
+        self.request_recovery(None);
+    }
+
+    /// Network-loss recovery: when `decoded` is `Some(id)`, tries a compact LTR recovery P-frame
+    /// immediately; otherwise gates IDR keyframes via `KeyframeGate` (2-strike confirmation for
+    /// the same lost point) and the 400 ms cooldown.
+    pub fn request_recovery(&self, decoded: Option<u32>) {
         let now = now_us();
         let last = self.last_keyframe_us.load(Relaxed);
         if last != 0 && now.saturating_sub(last) < 400_000 {
             return;
         }
-        self.last_keyframe_us.store(now, Relaxed);
         let v = self.video.lock().unwrap().clone();
-        if let Some(v) = v {
-            v.request_keyframe();
+        let Some(v) = v else { return };
+        if let Some(d) = decoded.filter(|&id| id > 0) {
+            if v.recover_ltr(d) {
+                self.last_keyframe_us.store(now, Relaxed);
+                self.kf_gate.lock().unwrap().first = None;
+                return;
+            }
+            if !self.kf_gate.lock().unwrap().confirm(d, now) {
+                return;
+            }
+        } else {
+            self.kf_gate.lock().unwrap().first = None;
         }
+        self.last_keyframe_us.store(now, Relaxed);
+        v.request_keyframe();
     }
 
     /// The lock screen or an elevation prompt is up (or gone): the viewer says it can't be seen.
@@ -285,6 +348,57 @@ impl SessionLink {
     }
 }
 
+/// Drops stale input that queued behind a network stall (> 2 s behind baseline) so a reconnect
+/// or Wi-Fi recovery never replays old clicks/keystrokes, ported from `airhand`'s `InputClock`.
+#[derive(Default)]
+struct InputClock {
+    baseline: Option<(i64, u64)>,
+    late_since: Option<u64>,
+    stale_released: bool,
+}
+
+impl InputClock {
+    const STALE_US: i64 = 2_000_000;
+    const RESET_LATE_US: u64 = 5_000_000;
+
+    /// Returns `Ok(())` to inject the event, or `Err(release_all)` to drop it (with `true` the
+    /// first time a stale burst begins so held keys are released).
+    fn check(&mut self, sent_us: u64, recv_us: u64) -> Result<(), bool> {
+        let offset = recv_us as i64 - sent_us as i64;
+        let Some((mut base, base_at)) = self.baseline else {
+            self.baseline = Some((offset, recv_us));
+            self.late_since = None;
+            self.stale_released = false;
+            return Ok(());
+        };
+        // Allow at most +1 ms/s upward baseline drift to absorb clock skew.
+        let elapsed_us = recv_us.saturating_sub(base_at);
+        let drifted = base.saturating_add((elapsed_us / 1000) as i64);
+        if offset > drifted.saturating_add(Self::STALE_US) {
+            let since = *self.late_since.get_or_insert(recv_us);
+            if recv_us.saturating_sub(since) >= Self::RESET_LATE_US {
+                // Path itself became slower for 5 s straight: re-anchor baseline.
+                self.baseline = Some((offset, recv_us));
+                self.late_since = None;
+                self.stale_released = false;
+                return Ok(());
+            }
+            let release = !self.stale_released;
+            self.stale_released = true;
+            return Err(release);
+        }
+        self.late_since = None;
+        self.stale_released = false;
+        if offset < base {
+            base = offset;
+            self.baseline = Some((base, recv_us));
+        } else if drifted > base && offset <= drifted {
+            self.baseline = Some((drifted.min(offset), recv_us));
+        }
+        Ok(())
+    }
+}
+
 pub struct Session {
     pub link: Arc<SessionLink>,
     pub(crate) ip: Ipv4Addr,
@@ -299,6 +413,7 @@ pub struct Session {
     file_clip_bidir: AtomicBool,
     ext_flags: u32,
     input: Mutex<Option<Arc<dyn Input>>>,
+    input_clock: Mutex<InputClock>,
     clipboard: Mutex<Option<Arc<dyn Clipboard>>>,
     cursor: Mutex<Option<Box<dyn Cursor>>>,
     audio: Mutex<Option<Box<dyn Service>>>,
@@ -519,26 +634,45 @@ impl Session {
                 let _ = tx.send(c);
             }
         };
+        let accept_input = |sent_us: Option<u64>, i: &Arc<dyn Input>| -> bool {
+            let Some(ts) = sent_us else { return true };
+            match self.input_clock.lock().unwrap().check(ts, now_us()) {
+                Ok(()) => true,
+                Err(release) => {
+                    if release {
+                        log("input: dropping stale queued input (>2s) and releasing keys");
+                        i.release_all();
+                    }
+                    false
+                }
+            }
+        };
         match ty {
             T_KEY => {
                 if let (Some(sc), Some(f), Some(i)) = (r.u16(), r.u8(), input()) {
-                    i.key(sc, f & 1 != 0, f & 2 != 0);
+                    if accept_input(r.u64(), &i) {
+                        i.key(sc, f & 1 != 0, f & 2 != 0);
+                    }
                 }
             }
             T_MOUSE_BUTTON => {
                 if let (Some(b), Some(f), Some(x), Some(y), Some(i)) = (r.u8(), r.u8(), r.u16(), r.u16(), input()) {
-                    i.button(b, f & 1 != 0, x, y, f & 2 != 0);
+                    if accept_input(r.u64(), &i) {
+                        i.button(b, f & 1 != 0, x, y, f & 2 != 0);
+                    }
                 }
             }
             T_SCROLL => {
                 if let (Some(dx), Some(dy), Some(i)) = (r.u16(), r.u16(), input()) {
                     // Viewers before the flag: a wheel sends whole notches (120), a trackpad or a
                     // finger drag anything in between.
-                    let precise = match r.u8() {
-                        Some(f) => f & SCROLL_F_PRECISE != 0,
-                        None => dx as i16 % 120 != 0 || dy as i16 % 120 != 0,
+                    let (precise, sent_us) = match r.u8() {
+                        Some(f) => (f & SCROLL_F_PRECISE != 0, r.u64()),
+                        None => (dx as i16 % 120 != 0 || dy as i16 % 120 != 0, None),
                     };
-                    i.scroll(dx as i16, dy as i16, precise);
+                    if accept_input(sent_us, &i) {
+                        i.scroll(dx as i16, dy as i16, precise);
+                    }
                 }
             }
             T_RELEASE_ALL => {
@@ -546,7 +680,7 @@ impl Session {
                     i.release_all();
                 }
             }
-            T_REQUEST_KEYFRAME => self.link.request_keyframe(),
+            T_REQUEST_KEYFRAME => self.link.request_recovery(r.u32()),
             T_SMALL_PACKETS => {
                 let Some(size) = r.u8().and_then(PacketSize::from_mode) else { return };
                 if self.ext_flags & CAP_WAN_MODE != 0 && size != PacketSize::Tiny { return; }
@@ -683,6 +817,9 @@ pub(crate) fn refuse_off(mut stream: TcpStream, why: &str) {
 }
 
 fn codec_name(info: &VideoInfo) -> &'static str {
+    if info.riv {
+        return "RIV";
+    }
     match (info.hevc, info.chroma_444, info.regions) {
         (true, true, true) => "HEVC 4:4:4 regions",
         (true, _, true) => "HEVC regions",
@@ -693,6 +830,9 @@ fn codec_name(info: &VideoInfo) -> &'static str {
 }
 
 fn codec_id(info: &VideoInfo) -> &'static str {
+    if info.riv {
+        return "RIV";
+    }
     match (info.hevc, info.chroma_444, info.regions) {
         (true, true, true) => "HEVC_444_REGIONS",
         (true, _, true) => "HEVC_REGIONS",
@@ -776,6 +916,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         file_clip_bidir: AtomicBool::new(granted & F_FILE_CLIP_BIDIR != 0),
         ext_flags,
         input: Mutex::new(None),
+        input_clock: Mutex::new(InputClock::default()),
         clipboard: Mutex::new(None),
         cursor: Mutex::new(None),
         audio: Mutex::new(None),
@@ -844,13 +985,15 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         server.udp.set_packet_size(token, PacketSize::Tiny);
         server.udp.set_pace_mbps(pace.mbps() as u64);
     }
-    let stream = hello.grant_stream(host.caps());
+    let riv = hello.riv && (host.caps() & CAP_RIV != 0);
+    let stream = if riv { 0 } else { hello.grant_stream(host.caps()) };
     let spec = VideoSpec {
         req: hello.req,
         regions: stream,
         viewport: hello.viewport,
-        hevc: hello.hevc,
-        chroma_444: !wan_mode && hello.hevc && hello.flags & F_CHROMA_444 != 0,
+        hevc: !riv && hello.hevc,
+        riv,
+        chroma_444: !wan_mode && !riv && hello.hevc && hello.flags & F_CHROMA_444 != 0,
         cursor_in_video,
         audio: granted & F_AUDIO != 0,
         rates: Box::new(move |base, size| {
@@ -898,6 +1041,7 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         fps: ctrl.fps(),
         kbps: ctrl.kbps(),
         hevc: info.hevc,
+        riv: info.riv,
         granted,
         display_id,
         displays: platform.displays(),
@@ -1548,5 +1692,40 @@ impl Input for Watched {
 
     fn paste(&self) {
         self.input.paste();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_clock_drops_stale_burst_and_reanchors_after_route_slowdown() {
+        let mut c = InputClock::default();
+        assert_eq!(c.check(1_000_000, 1_010_000), Ok(()));
+        assert_eq!(c.check(1_100_000, 1_120_000), Ok(()));
+        // Input delayed 2.5 s behind baseline: dropped, first drop requests release_all.
+        assert_eq!(c.check(1_200_000, 3_750_000), Err(true));
+        // Second stale event in the same burst does not re-trigger release_all.
+        assert_eq!(c.check(1_250_000, 3_800_000), Err(false));
+        // Fresh input resumes cleanly.
+        assert_eq!(c.check(3_900_000, 3_915_000), Ok(()));
+        // Sustained 5 s route slowdown re-anchors baseline instead of dropping forever.
+        assert_eq!(c.check(4_000_000, 6_500_000), Err(true));
+        assert_eq!(c.check(9_100_000, 11_600_000), Ok(()));
+    }
+
+    #[test]
+    fn keyframe_gate_requires_two_confirmations_spaced_by_50ms() {
+        let mut g = KeyframeGate::default();
+        assert!(!g.confirm(10, 1_000_000));
+        // Duplicate within 50 ms does not trigger.
+        assert!(!g.confirm(10, 1_020_000));
+        // Second confirmation >= 50 ms later triggers and resets.
+        assert!(g.confirm(10, 1_060_000));
+        assert!(!g.confirm(10, 1_120_000));
+        // Different decoded id starts a fresh gate.
+        assert!(!g.confirm(11, 1_200_000));
+        assert!(g.confirm(11, 1_260_000));
     }
 }

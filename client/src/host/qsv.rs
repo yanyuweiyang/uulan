@@ -1191,7 +1191,7 @@ impl QsvEncoder {
             }
             self.stats.times.lock().unwrap().record(now_us().saturating_sub(submit_us));
             let id = self.next_id.fetch_add(1, Relaxed);
-            (self.out)(Encoded { data, key, capture_us, id });
+            (self.out)(Encoded { data, key, ltr: false, capture_us, id });
             if self.trial.swap(false, Relaxed) {
                 trial(false);
             }
