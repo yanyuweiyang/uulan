@@ -97,6 +97,36 @@ fn open_log_named(name: &str) {
     }
 }
 
+/// The system host runs as SYSTEM, whose `%APPDATA%` is under the system profile and is not
+/// included in the signed-in user's log export. Put its telemetry beside the user's app logs so
+/// `关于 → 导出日志` can collect the measurements for the incoming controlled session.
+fn telemetry_log_path() -> Option<std::path::PathBuf> {
+    if system_mode() {
+        telemetry_log_path_for(true, None, service::user_data_dir(), Some(service::data_dir()))
+    } else {
+        telemetry_log_path_for(
+            false,
+            std::env::var_os("APPDATA").map(std::path::PathBuf::from),
+            None,
+            None,
+        )
+    }
+}
+
+fn telemetry_log_path_for(
+    system_host: bool,
+    appdata: Option<std::path::PathBuf>,
+    user_data: Option<std::path::PathBuf>,
+    service_data: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    let dir = if system_host {
+        user_data.or(service_data)?
+    } else {
+        appdata?.join("uulan")
+    };
+    Some(dir.join("telemetry.jsonl"))
+}
+
 /// The host: the shared engine (crates/host-core) on this PC's adapters (platform.rs).
 pub struct Server {
     core: Arc<uulan_host_core::Server>,
@@ -517,7 +547,7 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
             max_fps: opts.max_fps,
             max_kbps: opts.max_kbps,
             // Every 500 ms interval and change, next to host.log (for tuning; 20 MiB × 3 at most).
-            telemetry_log: std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("uulan").join("telemetry.jsonl")),
+            telemetry_log: telemetry_log_path(),
             ..Default::default()
         },
     )?;
@@ -528,6 +558,45 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
         ds.iter().map(|d| format!("{} {}×{} [{}]", d.name, d.width(), d.height(), d.adapter)).collect::<Vec<_>>().join(", ")
     ));
     Ok(server)
+}
+
+#[cfg(test)]
+mod telemetry_path_tests {
+    use super::telemetry_log_path_for;
+    use std::path::PathBuf;
+
+    #[test]
+    fn system_host_telemetry_is_written_where_user_export_can_read_it() {
+        let path = telemetry_log_path_for(
+            true,
+            Some(PathBuf::from(r"C:\Users\SYSTEM\AppData\Roaming")),
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming\uulan")),
+            Some(PathBuf::from(r"C:\ProgramData\uulan")),
+        );
+        assert_eq!(path, Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming\uulan\telemetry.jsonl")));
+    }
+
+    #[test]
+    fn system_host_without_user_profile_falls_back_to_service_data() {
+        let path = telemetry_log_path_for(
+            true,
+            Some(PathBuf::from(r"C:\Users\SYSTEM\AppData\Roaming")),
+            None,
+            Some(PathBuf::from(r"C:\ProgramData\uulan")),
+        );
+        assert_eq!(path, Some(PathBuf::from(r"C:\ProgramData\uulan\telemetry.jsonl")));
+    }
+
+    #[test]
+    fn regular_host_keeps_telemetry_in_appdata() {
+        let path = telemetry_log_path_for(
+            false,
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming")),
+            None,
+            None,
+        );
+        assert_eq!(path, Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming\uulan\telemetry.jsonl")));
+    }
 }
 
 /// Command-line host: runs until the process is killed.

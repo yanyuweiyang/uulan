@@ -228,6 +228,7 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(app.join("client.log"), "viewer log\n").unwrap();
+        std::fs::write(app.join("telemetry.jsonl"), "{\"host\":{\"encode_avg_us\":5000}}\n").unwrap();
         std::fs::write(app.join("config.json"), r#"{"host":{"password":"123456"}}"#).unwrap();
         std::fs::write(svc.join("system-host.log"), "failed to start: 没有硬件编码器\n").unwrap();
         std::fs::write(svc.join("telemetry.jsonl.1"), "{}\n").unwrap();
@@ -258,14 +259,14 @@ mod tests {
         assert!(!out.join(format!("{name}.part")).exists());
         if let Ok(l) = std::process::Command::new("unzip").arg("-l").arg(&zip).output() {
             let l = String::from_utf8_lossy(&l.stdout);
-            for want in ["system-info.txt", "app/client.log", "service/system-host.log"] {
+            for want in ["system-info.txt", "app/client.log", "app/telemetry.jsonl", "service/system-host.log"] {
                 assert!(l.contains(want), "{want} missing: {l}");
             }
             assert!(!l.contains("config.json") && !l.contains("telemetry.jsonl.1"), "{l}");
             let info = std::process::Command::new("unzip").arg("-p").arg(&zip).arg("system-info.txt").output().unwrap();
             let info = String::from_utf8(info.stdout).unwrap();
             assert!(info.contains("设备名 PC/1") && info.contains("允许被控：开") && info.contains("Basic Render Driver"), "{info}");
-            assert!(info.contains("service/system-host.log"), "{info}");
+            assert!(info.contains("service/system-host.log") && info.contains("app/telemetry.jsonl"), "{info}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

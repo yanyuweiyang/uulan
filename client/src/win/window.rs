@@ -1893,8 +1893,16 @@ impl Ui {
             )
         } else {
             format!(
-                "{}×{} {}  ·  {}  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
-                sw, sh, codec, fps_tag, s.latency_avg_ms, mbps
+                "{}×{} {}  ·  {}  ·  延迟 {:.0} ms (编网{:.0} 解{:.0} 显{:.0})  ·  {:.0} Mbit/s",
+                sw,
+                sh,
+                codec,
+                fps_tag,
+                s.latency_avg_ms,
+                s.net_avg_ms,
+                s.decode_avg_ms,
+                s.present_avg_ms,
+                mbps
             )
         };
     }

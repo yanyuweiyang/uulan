@@ -416,6 +416,9 @@ pub struct Capture {
     /// Desktop size of the monitor (rotated, physical pixels).
     pub native: (u32, u32),
     qpc_freq: i64,
+    /// Last `now_us()` when `AcquireNextFrame(0)` returned `WAIT_TIMEOUT`, proving no desktop
+    /// update existed yet at that instant (bounds stale DWM `LastPresentTime` on idle 1-fps ticks).
+    last_timeout_us: u64,
     lost_logged: bool,
     /// Capture is lost to the lock screen / a UAC prompt (SecureDesktop), not just paused.
     pub secure_desktop: bool,
@@ -485,6 +488,7 @@ impl Capture {
                 adapter: name,
                 native: ((r.right - r.left) as u32, (r.bottom - r.top) as u32),
                 qpc_freq: freq.max(1),
+                last_timeout_us: 0,
                 lost_logged: false,
                 secure_desktop: false,
                 setup: String::new(),
@@ -657,6 +661,7 @@ impl Capture {
                 adapter: name,
                 native: (vw, vh),
                 qpc_freq: freq.max(1),
+                last_timeout_us: 0,
                 lost_logged: false,
                 secure_desktop: false,
                 setup,
@@ -765,6 +770,7 @@ impl Capture {
             let ar = loop {
                 match dup.AcquireNextFrame(0, &mut info, &mut res) {
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        self.last_timeout_us = now_us();
                         let now = Instant::now();
                         if now >= deadline {
                             break Err(e);
@@ -1054,7 +1060,16 @@ impl Capture {
         let mut now = 0i64;
         let _ = QueryPerformanceCounter(&mut now);
         let age_us = ((now - info.LastPresentTime).max(0) as i128 * 1_000_000 / self.qpc_freq as i128) as u64;
-        Ok(Some(now_us().saturating_sub(age_us.min(100_000))))
+        let now_local = now_us();
+        let last_timeout = std::mem::take(&mut self.last_timeout_us);
+        // If AcquireNextFrame(0) timed out moments ago, no frame existed yet then; clamp stale
+        // idle DWM LastPresentTime values so 1-fps idle updates don't inflate reported latency.
+        let max_age = if last_timeout != 0 {
+            now_local.saturating_sub(last_timeout).min(100_000)
+        } else {
+            100_000
+        };
+        Ok(Some(now_local.saturating_sub(age_us.min(max_age))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1306,7 +1321,16 @@ impl Capture {
         let mut now = 0i64;
         let _ = QueryPerformanceCounter(&mut now);
         let age_us = ((now - info.LastPresentTime).max(0) as i128 * 1_000_000 / self.qpc_freq as i128) as u64;
-        Ok(Some(now_us().saturating_sub(age_us.min(100_000))))
+        let now_local = now_us();
+        let last_timeout = std::mem::take(&mut self.last_timeout_us);
+        // If AcquireNextFrame(0) timed out moments ago, no frame existed yet then; clamp stale
+        // idle DWM LastPresentTime values so 1-fps idle updates don't inflate reported latency.
+        let max_age = if last_timeout != 0 {
+            now_local.saturating_sub(last_timeout).min(100_000)
+        } else {
+            100_000
+        };
+        Ok(Some(now_local.saturating_sub(age_us.min(max_age))))
     }
 
     unsafe fn copy_wgc(&mut self, tex: &ID3D11Texture2D, size: (u32, u32)) -> Result<Option<u64>> {
