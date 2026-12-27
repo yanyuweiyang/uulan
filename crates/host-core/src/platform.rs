@@ -24,6 +24,8 @@ pub struct DisplayRequest {
     pub fps: u32,
     /// The viewer's screen: pixels and scale in percent (a virtual display is made that size).
     pub screen: Option<(u16, u16, u16)>,
+    /// True for an auxiliary popout display session (no audio, clipboard, privacy, or HUD).
+    pub aux: bool,
 }
 
 /// A session the host can't start: the HelloAck status and why, for the viewer.
@@ -117,6 +119,10 @@ pub trait HostSession: Send + Sync {
         None
     }
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
+        None
+    }
+    /// Single-app handoff adapter (window enumeration, snapshot, activate, restore).
+    fn app_handoff(&self) -> Option<Box<dyn AppHandoff>> {
         None
     }
     /// What is copied here, for T_FILE_PULL.
@@ -233,6 +239,9 @@ pub trait Input: Send + Sync {
     fn release_all(&self);
     /// The platform's paste shortcut, where the focus is.
     fn paste(&self) {}
+    /// Temporarily freezes remote input during display/app-handoff transitions without clobbering
+    /// the host user's own HUD freeze toggle.
+    fn set_transition_frozen(&self, _frozen: bool) {}
 }
 
 pub trait Cursor: Send {
@@ -281,6 +290,62 @@ pub enum Copied {
     ClearFiles,
 }
 
+/// Screen rectangle in physical desktop coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// The active display currently captured by the host video pipeline.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveDisplay {
+    pub id: u32,
+    pub device: String,
+    pub rect: DisplayRect,
+    pub virt: bool,
+}
+
+/// Structured outcome of restoring physical displays after 熄屏.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayRestore {
+    Restored(ActiveDisplay),
+    OriginalMonitorMissing(ActiveDisplay),
+    Headless(ActiveDisplay),
+    Failed(String),
+}
+
+/// Result of positioning/focusing a handed-off application window on the target display.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivationResult {
+    pub title: String,
+    pub focused: bool,
+    pub note: String,
+}
+
+/// Result of restoring a handed-off application window back to its original physical placement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreResult {
+    pub restored: bool,
+    pub note: String,
+}
+
+/// Prepared application target holding its pre-handoff window snapshot and verified identity.
+pub trait PreparedApp: Send {
+    fn title(&self) -> &str;
+    fn activate(&mut self, display: &ActiveDisplay) -> Result<ActivationResult, String>;
+    fn is_alive(&self) -> bool;
+    fn restore(&mut self, display: &DisplayRestore) -> RestoreResult;
+}
+
+/// Platform adapter for single-app handoff (window enumeration + snapshot creation).
+pub trait AppHandoff: Send {
+    fn list_apps(&mut self) -> Result<Vec<uulan_core::proto::AppEntry>, String>;
+    fn prepare(&mut self, item_id: u64) -> Result<Box<dyn PreparedApp>, String>;
+}
+
 /// The privacy screen: windows over the displays (the capture leaves them out), and the
 /// displays dark (熄屏).
 pub trait Privacy: Send {
@@ -289,11 +354,28 @@ pub trait Privacy: Send {
     fn cover(&mut self, image: Option<Vec<u8>>, on_hotkey: Box<dyn Fn() + Send + Sync>) -> anyhow::Result<String>;
     fn uncover(&mut self);
     fn set_image(&mut self, image: Option<Vec<u8>>);
+    /// Whether the local emergency-exit hotkey (Ctrl+Alt+P) is actually installed for the active cover.
+    fn hotkey_installed(&self) -> bool {
+        true
+    }
+    /// Current display being streamed by this session.
+    fn current_display(&self) -> ActiveDisplay {
+        ActiveDisplay::default()
+    }
+    /// True when the session started headless on a virtual monitor (no physical monitors to turn off).
+    fn is_headless(&self) -> bool {
+        false
+    }
+    /// True when the session is streaming the composite ALL_DISPLAYS view.
+    fn is_all_displays(&self) -> bool {
+        false
+    }
     /// Displays dark. `screen`: the viewer's screen, for a virtual display that size (超级屏);
     /// the platform moves the stream to it (`SessionLink::video_switched`).
-    fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> anyhow::Result<()>;
-    /// Displays back (and the stream on the display it started on).
-    fn displays_on(&mut self);
+    /// When `wait_video` is true, blocks (bounded) until the video pipeline confirms the new display.
+    fn displays_off(&mut self, screen: Option<(u16, u16, u16)>, wait_video: bool) -> anyhow::Result<ActiveDisplay>;
+    /// Displays back (and optionally waits for the video stream to return to the restored display).
+    fn displays_on(&mut self, wait_video: bool) -> DisplayRestore;
 }
 
 /// Files and folders on the host, for the file connection.

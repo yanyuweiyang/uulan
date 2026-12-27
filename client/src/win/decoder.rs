@@ -263,6 +263,12 @@ impl MfDecoder {
             if let Ok(oa) = mft.GetOutputStreamAttributes(0) {
                 // One surface is held for redraws, one may be in the video processor.
                 let _ = oa.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT, 6);
+                // Allow 3D pixel shaders to sample NV12/AYUV decoder outputs directly (zero VP).
+                let _ = oa.SetUINT32(
+                    &MF_SA_D3D11_BINDFLAGS,
+                    (windows::Win32::Graphics::Direct3D11::D3D11_BIND_DECODER.0
+                        | windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                );
             }
 
             let t = MFCreateMediaType()?;

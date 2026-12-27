@@ -101,6 +101,12 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 }
                 Event::PowerResult { ok, message } => eprintln!("power result (ok={ok}): {message}"),
                 Event::InputFrozen(frozen) => eprintln!("host input frozen: {frozen}"),
+                Event::AppList(list) => {
+                    eprintln!("app list req={} ok={} count={}", list.request_id, list.ok, list.items.len());
+                }
+                Event::AppState(st) => {
+                    eprintln!("app handoff op={} phase={} privacy={} title={:?}", st.operation_id, st.phase, st.effective_privacy, st.title);
+                }
                 Event::Chroma(is_444) => {
                     eprintln!("host chroma subsampling: {}", if is_444 { "4:4:4" } else { "4:2:0" })
                 }

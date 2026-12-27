@@ -440,6 +440,7 @@ impl Settings {
             viewport: None,
             screen: None,
             regions: !riv && self.regions() && hevc,
+            parent_token: None,
         }
     }
 }
@@ -472,6 +473,9 @@ pub struct HostConfig {
     pub p2p_enabled: bool,
     pub p2p_secret_key: String,
     pub p2p_relay_urls: Vec<String>,
+    /// When true and custom relays are configured, append N0 default relays as fallback.
+    #[serde(default = "default_true")]
+    pub p2p_relay_fallback: bool,
     pub p2p_id_server: String,
     pub enabled: bool,
     pub password: String,
@@ -488,6 +492,7 @@ impl std::fmt::Debug for HostConfig {
             .field("port", &self.port)
             .field("show_hud", &self.show_hud)
             .field("p2p_enabled", &self.p2p_enabled)
+            .field("p2p_relay_fallback", &self.p2p_relay_fallback)
             .finish_non_exhaustive()
     }
 }
@@ -502,7 +507,52 @@ impl Default for HostConfig {
             p2p_enabled: false,
             p2p_secret_key: String::new(),
             p2p_relay_urls: Vec::new(),
+            p2p_relay_fallback: true,
             p2p_id_server: String::new(),
+        }
+    }
+}
+
+/// Optional EasyTier mesh plugin configuration (external user-supplied binary).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EasyTierConfig {
+    pub enabled: bool,
+    pub binary_path: String,
+    pub network_name: String,
+    pub network_secret: String,
+    pub peers: Vec<String>,
+    pub ipv4: String,
+    pub no_tun: bool,
+    pub port_forwards: Vec<String>,
+}
+
+impl std::fmt::Debug for EasyTierConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EasyTierConfig")
+            .field("enabled", &self.enabled)
+            .field("binary_path", &self.binary_path)
+            .field("network_name", &self.network_name)
+            .field("network_secret", &if self.network_secret.is_empty() { "" } else { "***" })
+            .field("peers", &self.peers)
+            .field("ipv4", &self.ipv4)
+            .field("no_tun", &self.no_tun)
+            .field("port_forwards", &self.port_forwards)
+            .finish()
+    }
+}
+
+impl Default for EasyTierConfig {
+    fn default() -> Self {
+        EasyTierConfig {
+            enabled: false,
+            binary_path: String::new(),
+            network_name: String::new(),
+            network_secret: String::new(),
+            peers: Vec::new(),
+            ipv4: String::new(),
+            no_tun: false,
+            port_forwards: Vec::new(),
         }
     }
 }
@@ -585,6 +635,7 @@ pub struct Config {
     /// Recently used hosts, newest first.
     pub hosts: Vec<SavedHost>,
     pub host: HostConfig,
+    pub easytier: EasyTierConfig,
     pub ui: UiConfig,
     /// Where files received on this computer go, as viewer and as host (an absolute path);
     /// empty: the Downloads folder. Read at the start of each batch (files::chosen_dir).
@@ -702,6 +753,11 @@ pub fn data_dir() -> Option<PathBuf> {
     Some(base.join("uulan"))
 }
 
+/// Optional directory where users may place `easytier-core.exe` / `easytier-cli.exe`.
+pub fn easytier_plugin_dir() -> Option<PathBuf> {
+    Some(data_dir()?.join("plugins").join("easytier"))
+}
+
 fn path() -> Option<PathBuf> {
     Some(data_dir()?.join("config.json"))
 }
@@ -727,7 +783,7 @@ pub fn unprotect_json_secrets(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
 fn transform_secrets(value: &mut serde_json::Value, f: impl Fn(&str) -> anyhow::Result<String> + Copy) -> anyhow::Result<()> {
     match value {
         serde_json::Value::Object(map) => for (key, value) in map {
-            if matches!(key.as_str(), "password" | "p2p_secret_key") {
+            if matches!(key.as_str(), "password" | "p2p_secret_key" | "network_secret") {
                 if let Some(s) = value.as_str() { *value = serde_json::Value::String(f(s)?); }
             } else { transform_secrets(value, f)?; }
         },
@@ -858,16 +914,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dpapi_config_round_trips_only_secret_values() {
-        let input = br#"{"host":{"password":"host-pass","p2p_secret_key":"host-key"},"hosts":[{"password":"saved-pass","name":"laptop"}],"other":"visible"}"#;
+        let input = br#"{"host":{"password":"host-pass","p2p_secret_key":"host-key"},"easytier":{"network_secret":"et-secret","network_name":"mesh"},"hosts":[{"password":"saved-pass","name":"laptop"}],"other":"visible"}"#;
         let protected = protect_json_secrets(input, true).unwrap();
         let text = String::from_utf8(protected.clone()).unwrap();
         assert!(!text.contains("host-pass"));
         assert!(!text.contains("host-key"));
+        assert!(!text.contains("et-secret"));
         assert!(!text.contains("saved-pass"));
+        assert!(text.contains("mesh"));
         assert!(text.contains("laptop"));
         let plain: serde_json::Value = serde_json::from_slice(&unprotect_json_secrets(&protected).unwrap()).unwrap();
         assert_eq!(plain["host"]["password"], "host-pass");
         assert_eq!(plain["host"]["p2p_secret_key"], "host-key");
+        assert_eq!(plain["easytier"]["network_secret"], "et-secret");
         assert_eq!(plain["hosts"][0]["password"], "saved-pass");
     }
 

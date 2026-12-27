@@ -20,6 +20,8 @@ pub struct Found {
     pub os: u8,
     /// Primary physical MAC address reported by newer hosts (for WOL).
     pub mac: Option<[u8; 6]>,
+    /// Optional P2P direct hint `(endpoint_id, iroh_udp_port)` advertised by newer hosts.
+    pub p2p: Option<(String, u16)>,
 }
 
 /// This machine's IPv4 addresses with their link kind (1 wired, 2 Wi-Fi, 0 other), for the
@@ -326,14 +328,24 @@ fn parse_reply(p: &[u8], from: Ipv4Addr) -> Option<Found> {
     }
     // Then the host OS (absent from Mac hosts that predate it).
     let os = r.u8().unwrap_or(OS_MAC);
-    // Optional MAC address trailer (u8(1) + 6 bytes).
-    let mac = if r.u8() == Some(1) {
+    // Optional MAC address trailer (u8(1) + 6 bytes; u8(0) when absent and followed by P2P hint).
+    let mac_tag = r.u8();
+    let mac = if mac_tag == Some(1) {
         r.bytes(6).and_then(|b| b.try_into().ok())
     } else {
         None
     };
+    // Optional P2P direct-hint trailer (u8(1) + str8 endpoint_id + u16 iroh_udp_port).
+    let p2p = if mac_tag.is_some() && r.u8() == Some(1) {
+        match (r.str8(), r.u16()) {
+            (Some(id), Some(port)) if !id.is_empty() && port > 0 => Some((id, port)),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mac_via = links.iter().find(|(ip, _)| *ip == from).map(|(_, k)| kind_name(*k)).unwrap_or("");
-    Some(Found { addr: from, version, port, name, displays, via: "", mac_via, os, mac })
+    Some(Found { addr: from, version, port, name, displays, via: "", mac_via, os, mac, p2p })
 }
 
 fn request() -> Vec<u8> {
@@ -669,5 +681,34 @@ mod tests {
         w.u8(1).bytes(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
         let with_mac = parse_reply(&w.0, ip).expect("reply with mac");
         assert_eq!(with_mac.mac, Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]));
+        assert_eq!(with_mac.p2p, None);
+    }
+
+    #[test]
+    fn d_reply_with_p2p_hint_and_optional_mac() {
+        let ip: Ipv4Addr = "192.168.1.20".parse().unwrap();
+        let make_base = || {
+            let mut w = Writer::default();
+            w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(47800).str8("win-pc");
+            write_displays(&mut w, &[DisplayInfo { id: 1, width: 1920, height: 1080, main: true, name: "Main".into() }]);
+            w.u8(1).bytes(&[192, 168, 1, 20]).u8(1).u8(OS_WINDOWS);
+            w
+        };
+
+        let legacy = parse_reply(&make_base().0, ip).expect("legacy");
+        assert_eq!(legacy.mac, None);
+        assert_eq!(legacy.p2p, None);
+
+        let mut both = make_base();
+        both.u8(1).bytes(&[1, 2, 3, 4, 5, 6]).u8(1).str8("abc123").u16(49152);
+        let parsed_both = parse_reply(&both.0, ip).expect("mac+p2p");
+        assert_eq!(parsed_both.mac, Some([1, 2, 3, 4, 5, 6]));
+        assert_eq!(parsed_both.p2p, Some(("abc123".into(), 49152)));
+
+        let mut p2p_only = make_base();
+        p2p_only.u8(0).u8(1).str8("def456").u16(51234);
+        let parsed_p2p = parse_reply(&p2p_only.0, ip).expect("p2p only");
+        assert_eq!(parsed_p2p.mac, None);
+        assert_eq!(parsed_p2p.p2p, Some(("def456".into(), 51234)));
     }
 }

@@ -7,10 +7,12 @@
 //! A host that dies with it on leaves that to the next system host: vdisplay::cleanup removes
 //! the virtual monitor, and `recover` asks Windows for the layout it keeps for the real monitors.
 
+use super::desktop_icons;
 use super::displays::{self, Display};
 use super::log;
 use super::vdisplay::{self, Spec};
 use anyhow::{anyhow, bail, Result};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::POINTL;
@@ -72,6 +74,15 @@ pub struct Dark {
     /// The layout to put back (the real monitors, with the virtual one beside them).
     saved: Option<Layout>,
     hold: Option<vdisplay::Hold>,
+    icon_snap: Option<PathBuf>,
+    _icon_pause: desktop_icons::AutoGuardPause,
+}
+
+/// Structured result of restoring physical displays from 熄屏.
+pub enum RestoreOutcome {
+    Restored(Display),
+    OriginalMissing(Display),
+    Failed(String),
 }
 
 impl Dark {
@@ -80,8 +91,10 @@ impl Dark {
     pub fn start(spec: Spec) -> Result<(Dark, Display)> {
         // The system host: the display layout is set from the input desktop.
         super::desktop::follow();
+        let icon_pause = desktop_icons::pause_auto_guard();
+        let icon_snap = desktop_icons::capture_explicit();
         let hold = vdisplay::acquire(spec)?;
-        let mut dark = Dark { saved: None, hold: Some(hold) };
+        let mut dark = Dark { saved: None, hold: Some(hold), icon_snap, _icon_pause: icon_pause };
         let saved = query()?;
         let mut off = saved.clone();
         let mut kept = 0;
@@ -120,21 +133,35 @@ impl Dark {
         Ok((dark, v))
     }
 
-    /// The real monitors back on (and the virtual one gone): the monitor to stream again, the one
-    /// the session started on (`home`) if it is back, else the main one.
-    pub fn end(mut self, home: &Display) -> Option<Display> {
+    /// The real monitors back on (and the virtual one gone): returns structured restoration status.
+    pub fn end(mut self, home: &Display) -> RestoreOutcome {
         let was_dark = self.saved.is_some();
-        self.restore();
+        if let Err(err) = self.restore_checked() {
+            return RestoreOutcome::Failed(err);
+        }
         let all = if was_dark {
             wait_for(Duration::from_secs(3), |all| !all.iter().any(|d| d.virt) && all.iter().any(|d| !d.virt))
                 .unwrap_or_else(displays::all)
         } else {
             displays::all()
         };
-        all.iter().find(|d| d.device == home.device && !d.virt).cloned().or_else(|| displays::choose(&all, home.id))
+        if let Some(exact) = all.iter().find(|d| d.device == home.device && !d.virt).cloned() {
+            RestoreOutcome::Restored(exact)
+        } else if let Some(fallback) = displays::choose(&all, home.id) {
+            if was_dark && fallback.virt {
+                RestoreOutcome::Failed("实体显示器未能恢复上线".into())
+            } else if was_dark {
+                RestoreOutcome::OriginalMissing(fallback)
+            } else {
+                RestoreOutcome::Restored(fallback)
+            }
+        } else {
+            RestoreOutcome::Failed("恢复后未检测到任何可用显示器".into())
+        }
     }
 
-    fn restore(&mut self) {
+    fn restore_checked(&mut self) -> std::result::Result<(), String> {
+        let mut real_ok = true;
         if let Some(l) = self.saved.take() {
             super::desktop::follow();
             let r = apply(Some(&l), SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES)
@@ -144,16 +171,35 @@ impl Dark {
                 .or_else(|_| apply(None, SDC_APPLY | SDC_TOPOLOGY_EXTEND));
             match r {
                 Ok(()) => {
-                    // Before the virtual monitor goes: there must always be one left.
+                    // Before the virtual monitor goes: confirm a real monitor is actually back.
                     let back = wait_for(Duration::from_secs(5), |all| all.iter().any(|d| !d.virt));
-                    log(if back.is_some() { "displays back on" } else { "displays back: no real monitor after 5 s" });
+                    if back.is_some() {
+                        log("displays back on");
+                    } else {
+                        log("displays back: no real monitor after 5 s; keeping virtual monitor alive");
+                        real_ok = false;
+                    }
                 }
-                Err(e) => log(format!("displays back: {e:#} (Win+P brings them back)")),
+                Err(e) => {
+                    log(format!("displays back: {e:#} (Win+P brings them back)"));
+                    real_ok = false;
+                }
             }
+        }
+        if !real_ok {
+            return Err("5 秒内未检测到实体显示器恢复".into());
         }
         if let Some(h) = self.hold.take() {
             h.release_now();
         }
+        if let Some(snap) = self.icon_snap.take() {
+            desktop_icons::schedule_restore_explicit(snap);
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        let _ = self.restore_checked();
     }
 }
 

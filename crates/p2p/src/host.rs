@@ -16,30 +16,62 @@ const STALE_ASM_MS: u64 = 500;
 const STALE_UNI_MS: u64 = 300;
 pub(super) const UNI_FRAME_HEADER_LEN: usize = 24;
 
+#[derive(Clone)]
+struct ActiveSession {
+    conn_id: usize,
+    peer: EndpointId,
+    primary_token: u32,
+    conn: Connection,
+    primary_frame_streams: bool,
+    aux_tokens: HashMap<u32, bool>,
+}
+
 #[derive(Default)]
-pub(super) struct Active(Mutex<Option<(usize, EndpointId, u32, Connection, bool)>>);
+pub(super) struct Active(Mutex<Option<ActiveSession>>);
 impl Active {
-    fn session(&self, connection: usize) -> Option<(u32, bool)> {
+    fn primary_token(&self, connection: usize) -> Option<u32> {
         self.0
             .lock()
             .unwrap()
             .as_ref()
-            .filter(|(id, _, _, _, _)| *id == connection)
-            .map(|(_, _, t, _, fs)| (*t, *fs))
+            .filter(|s| s.conn_id == connection)
+            .map(|s| s.primary_token)
     }
-    fn token(&self, connection: usize) -> Option<u32> {
-        self.session(connection).map(|(t, _)| t)
+
+    fn session_for_packet(&self, connection: usize, token: u32) -> Option<bool> {
+        let g = self.0.lock().unwrap();
+        let s = g.as_ref().filter(|s| s.conn_id == connection)?;
+        if token == s.primary_token {
+            Some(s.primary_frame_streams)
+        } else {
+            s.aux_tokens.get(&token).copied()
+        }
+    }
+
+    fn token_alive(&self, connection: usize, token: u32) -> bool {
+        self.session_for_packet(connection, token).is_some()
     }
 }
+
 struct SessionGuard(Arc<Active>, usize, u32);
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         let mut active = self.0 .0.lock().unwrap();
         if active
             .as_ref()
-            .is_some_and(|(id, _, token, _, _)| *id == self.1 && *token == self.2)
+            .is_some_and(|s| s.conn_id == self.1 && s.primary_token == self.2)
         {
             *active = None;
+        }
+    }
+}
+
+struct AuxGuard(Arc<Active>, usize, u32);
+impl Drop for AuxGuard {
+    fn drop(&mut self) {
+        let mut active = self.0 .0.lock().unwrap();
+        if let Some(s) = active.as_mut().filter(|s| s.conn_id == self.1) {
+            s.aux_tokens.remove(&self.2);
         }
     }
 }
@@ -198,7 +230,6 @@ impl FrameStreamSender {
         let len = (done.count as usize - 1) * done.unit + done.last_len;
         done.data.truncate(len);
         self.last_sent_id = Some(frame_id);
-        // Drop any older incomplete loopback assemblies superseded by this frame.
         let older: Vec<u32> = self
             .assemblies
             .keys()
@@ -223,11 +254,9 @@ impl FrameStreamSender {
     ) {
         let now = Instant::now();
         let is_key = flags & VIDEO_F_KEY != 0;
-        // Prune finished handles.
         self.inflight
             .retain(|u| u.cancel.as_ref().is_some_and(|tx| !tx.is_closed()));
         if is_key {
-            // New keyframe supersedes every older in-flight frame: RESET_STREAM them immediately.
             for mut u in self.inflight.drain(..) {
                 if let Some(tx) = u.cancel.take() {
                     let _ = tx.send(());
@@ -271,6 +300,7 @@ impl FrameStreamSender {
             ) else {
                 return Ok(());
             };
+            let _ = tx.set_priority(if is_key { PRIO_VIDEO_KEY } else { PRIO_VIDEO_DELTA });
             let send = async {
                 tx.write_all(&hdr).await?;
                 tx.write_all(&payload).await?;
@@ -305,7 +335,6 @@ pub(super) fn hello_wants_frame_streams(frame: &[u8]) -> bool {
     if r.bytes(pw_len as usize).is_none() {
         return false;
     }
-    // Skip viewport (4B), screen (6B), stream (4B), then read ext_flags (4B).
     let (Some(_), Some(_), Some(_), Some(ext)) = (r.bytes(4), r.bytes(6), r.u32(), r.u32()) else {
         return false;
     };
@@ -324,10 +353,19 @@ impl P2pHostBridge {
         secret_key: &str,
         relay_urls: &[String],
     ) -> Result<Self> {
+        Self::start_with_fallback(tcp_port, udp_port, secret_key, relay_urls, true)
+    }
+    pub fn start_with_fallback(
+        tcp_port: u16,
+        udp_port: u16,
+        secret_key: &str,
+        relay_urls: &[String],
+        relay_fallback: bool,
+    ) -> Result<Self> {
         let worker = Worker::new()?;
         let endpoint = worker
             .rt()
-            .block_on(bind(Some(key(secret_key)?), relay_urls))?;
+            .block_on(bind_with_fallback(Some(key(secret_key)?), relay_urls, relay_fallback))?;
         let active = Arc::new(Active::default());
         worker
             .rt()
@@ -337,6 +375,16 @@ impl P2pHostBridge {
             endpoint,
             active,
         })
+    }
+    /// Returns `(endpoint_id, local_iroh_ipv4_udp_port)` for LAN discovery hints.
+    pub fn local_hint(&self) -> Option<(String, u16)> {
+        let port = self
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv4() && a.port() > 0)?
+            .port();
+        Some((self.endpoint.id().to_string(), port))
     }
     pub fn status(&self) -> P2pStatus {
         let relay = self
@@ -354,8 +402,8 @@ impl P2pHostBridge {
             },
             endpoint_id: Some(self.endpoint.id().to_string()),
             relay_url: relay,
-            remote_id: active.as_ref().map(|(_, id, _, _, _)| id.fmt_short().to_string()),
-            path: active.as_ref().and_then(|(_, _, _, c, _)| path(c)),
+            remote_id: active.as_ref().map(|s| s.peer.fmt_short().to_string()),
+            path: active.as_ref().and_then(|s| path(&s.conn)),
         }
     }
     pub fn peer(&self) -> Option<(String, ConnPath)> {
@@ -372,7 +420,7 @@ impl P2pHostBridge {
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .and_then(|(_, id, _, c, _)| Some((id.fmt_short().to_string(), path(c)?)));
+                    .and_then(|s| Some((s.peer.fmt_short().to_string(), path(&s.conn)?)));
                 if last != peer {
                     last = peer.clone();
                     callback(peer);
@@ -404,8 +452,7 @@ async fn serve(
     sock.connect(local(udp)).await?;
     let mut buf = vec![0; 65535];
     let mut tasks = JoinSet::new();
-    let mut frame_sender = FrameStreamSender::new();
-    let mut last_token: Option<u32> = None;
+    let mut frame_senders: HashMap<u32, FrameStreamSender> = HashMap::new();
     loop {
         tokio::select! {
             pair=c.accept_bi()=>{
@@ -414,7 +461,11 @@ async fn serve(
             }
             data=c.read_datagram()=>{
                 let data=data?;
-                if authorized_packet(&data,active.token(c.stable_id())){let _=sock.send(&data).await;}
+                if let Some(tok) = packet_token(&data) {
+                    if active.token_alive(c.stable_id(), tok) {
+                        let _ = sock.send(&data).await;
+                    }
+                }
             }
             n=sock.recv(&mut buf)=>{
                 let n=match n {
@@ -423,38 +474,51 @@ async fn serve(
                     Err(e) => return Err(e.into()),
                 };
                 let pkt = &buf[..n];
-                let Some((token, frame_streams)) = active.session(c.stable_id()) else { continue };
-                if !authorized_packet(pkt, Some(token)) {
-                    continue;
-                }
-                if last_token != Some(token) {
-                    frame_sender.reset_all();
-                    frame_sender.last_sent_id = None;
-                    last_token = Some(token);
-                }
+                let Some(tok) = packet_token(pkt) else { continue };
+                let Some(frame_streams) = active.session_for_packet(c.stable_id(), tok) else { continue };
+                frame_senders.retain(|&t, sender| {
+                    if active.token_alive(c.stable_id(), t) {
+                        true
+                    } else {
+                        sender.reset_all();
+                        false
+                    }
+                });
                 if frame_streams {
                     match pkt[2] {
-                        U_VIDEO_FEC => continue, // QUIC per-frame uni-stream already provides reliability.
+                        U_VIDEO_FEC | U_VIDEO_FEC_RS => continue,
                         U_VIDEO => {
-                            if let Some((fid, flags, cap, payload)) = frame_sender.push_fragment(pkt) {
-                                frame_sender.dispatch(&c, &mut tasks, token, fid, flags, cap, payload);
+                            let sender = frame_senders.entry(tok).or_insert_with(FrameStreamSender::new);
+                            if let Some((fid, flags, cap, payload)) = sender.push_fragment(pkt) {
+                                sender.dispatch(&c, &mut tasks, tok, fid, flags, cap, payload);
                             }
                             continue;
                         }
                         _ => {}
                     }
                 }
-                let _=c.send_datagram(Bytes::copy_from_slice(pkt));
+                let _ = c.send_datagram(Bytes::copy_from_slice(pkt));
             }
             Some(_)=tasks.join_next()=>{}
         }
     }
 }
-pub(super) fn authorized_packet(data: &[u8], token: Option<u32>) -> bool {
-    data.len() >= 8
-        && data[..2] == MAGIC.to_le_bytes()
-        && token.is_some_and(|t| data[4..8] == t.to_le_bytes())
+
+pub(super) fn packet_token(data: &[u8]) -> Option<u32> {
+    if data.len() >= 8 && data[..2] == MAGIC.to_le_bytes() {
+        Some(u32::from_le_bytes(data[4..8].try_into().ok()?))
+    } else {
+        None
+    }
 }
+
+#[allow(dead_code)]
+enum GuardKind {
+    None,
+    Primary(SessionGuard),
+    Aux(AuxGuard),
+}
+
 async fn stream(
     c: Connection,
     active: Arc<Active>,
@@ -466,21 +530,56 @@ async fn stream(
     let first = timeout(HANDSHAKE, read_frame(&mut rx)).await??;
     let id = c.stable_id();
     let peer = c.remote_id();
-    let (tcp, _session) = timeout(HANDSHAKE, async {
+    let (tcp, _guard) = timeout(HANDSHAKE, async {
         match first[0] {
             FILE_HELLO => {
+                let _ = tx.set_priority(PRIO_FILES);
                 ensure!(
                     first.len() == 5
                         && active
-                            .token(id)
+                            .primary_token(id)
                             .is_some_and(|t| first[1..] == t.to_le_bytes()),
                     "unauthenticated file stream"
                 );
                 let mut tcp = TcpStream::connect(local(port)).await?;
                 write_frame(&mut tcp, &first).await?;
-                Ok::<_, anyhow::Error>((tcp, None))
+                Ok::<_, anyhow::Error>((tcp, GuardKind::None))
+            }
+            T_POPOUT_HELLO => {
+                let _ = tx.set_priority(PRIO_CONTROL);
+                ensure!(first.len() >= 5, "short popout hello");
+                let parent = u32::from_le_bytes(first[1..5].try_into()?);
+                ensure!(
+                    active.primary_token(id) == Some(parent),
+                    "popout parent token mismatch"
+                );
+                let mut inner = Vec::with_capacity(1 + first.len() - 5);
+                inner.push(T_HELLO);
+                inner.extend_from_slice(&first[5..]);
+                let want_frame_streams = hello_wants_frame_streams(&inner);
+                let mut tcp = TcpStream::connect(local(port)).await?;
+                write_frame(&mut tcp, &first).await?;
+                let f = ack(&mut tcp, &mut tx).await?;
+                let guard = if f[1] == 0 {
+                    ensure!(f.len() >= 8, "short success ACK");
+                    let aux_token = u32::from_le_bytes(f[2..6].try_into()?);
+                    let mut g = active.0.lock().unwrap();
+                    let s = g.as_mut().filter(|s| s.conn_id == id && s.primary_token == parent);
+                    if let Some(s) = s {
+                        s.aux_tokens.insert(aux_token, want_frame_streams);
+                        GuardKind::Aux(AuxGuard(active.clone(), id, aux_token))
+                    } else {
+                        anyhow::bail!("primary session closed during popout handshake");
+                    }
+                } else {
+                    GuardKind::None
+                };
+                write_frame(&mut tx, &f).await?;
+                ensure!(f[1] == 0, "host refused POPOUT_HELLO");
+                Ok((tcp, guard))
             }
             T_HELLO => {
+                let _ = tx.set_priority(PRIO_CONTROL);
                 let attempts = limits.entry(peer);
                 let mut attempts = attempts.lock().await;
                 if attempts.locked() {
@@ -498,10 +597,17 @@ async fn stream(
                 let guard = if f[1] == 0 {
                     ensure!(f.len() >= 8, "short success ACK");
                     let token = u32::from_le_bytes(f[2..6].try_into()?);
-                    *active.0.lock().unwrap() = Some((id, peer, token, c.clone(), want_frame_streams));
-                    Some(SessionGuard(active, id, token))
+                    *active.0.lock().unwrap() = Some(ActiveSession {
+                        conn_id: id,
+                        peer,
+                        primary_token: token,
+                        conn: c.clone(),
+                        primary_frame_streams: want_frame_streams,
+                        aux_tokens: HashMap::new(),
+                    });
+                    GuardKind::Primary(SessionGuard(active, id, token))
                 } else {
-                    None
+                    GuardKind::None
                 };
                 write_frame(&mut tx, &f).await?;
                 ensure!(f[1] == 0, "host refused HELLO");

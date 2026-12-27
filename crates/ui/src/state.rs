@@ -2,10 +2,10 @@
 //! the running viewer session and this computer's host.
 
 use uulan_core::target::{P2pStatus, Target};
-use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
+use crate::{EasyTierStatus, HostBackend, Launch, Permission, PermissionWarning, Platform};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
-use uulan_core::config::{new_password, unix_now, Config, SavedHost};
+use uulan_core::config::{new_password, unix_now, Config, EasyTierConfig, SavedHost};
 use uulan_core::discovery::{self, Found};
 use uulan_core::proto::DEFAULT_PORT;
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
@@ -34,6 +34,9 @@ pub enum Msg {
     /// Connect (Windows: `uulan <host>` started while the app was already running).
     Connect(SessionRequest),
     LogsExported(Result<std::path::PathBuf, String>),
+    DoctorDone(Result<String, String>),
+    RelayProbeDone(Result<(Vec<String>, String), String>),
+    EasyTierUpdated(Result<EasyTierStatus, String>),
     WakeTick { addr: String, port: u16, elapsed: u8 },
     WakeOnline { addr: String, port: u16, connect: Option<SessionRequest> },
     WakeTimeout { addr: String, port: u16, name: String },
@@ -56,6 +59,26 @@ pub enum LogExport {
     Idle,
     Running,
     Done(std::path::PathBuf),
+    Failed(String),
+}
+
+/// 关于 → 网络诊断.
+#[derive(Clone, Default)]
+pub enum DoctorState {
+    #[default]
+    Idle,
+    Running,
+    Done(String),
+    Failed(String),
+}
+
+/// 设置 → P2P 设置 → 测速并排序.
+#[derive(Clone, Default)]
+pub enum RelayProbeState {
+    #[default]
+    Idle,
+    Running,
+    Done { ranked_custom: Vec<String>, report: String },
     Failed(String),
 }
 
@@ -157,6 +180,11 @@ pub struct AppState {
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
     pub log_export: LogExport,
+    pub doctor: DoctorState,
+    pub relay_probe: RelayProbeState,
+    pub easytier_status: EasyTierStatus,
+    pub easytier_busy: bool,
+    pub easytier_error: Option<String>,
     /// 开机启动 as the system has it (None: not offered), being changed, and why that failed.
     pub autostart: Option<bool>,
     pub autostart_busy: bool,
@@ -277,6 +305,11 @@ impl AppState {
             host_error: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
+            doctor: DoctorState::Idle,
+            relay_probe: RelayProbeState::Idle,
+            easytier_status: EasyTierStatus::default(),
+            easytier_busy: false,
+            easytier_error: None,
             autostart,
             autostart_busy: false,
             autostart_error: None,
@@ -309,6 +342,11 @@ impl AppState {
             host_error: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
+            doctor: DoctorState::Idle,
+            relay_probe: RelayProbeState::Idle,
+            easytier_status: EasyTierStatus::default(),
+            easytier_busy: false,
+            easytier_error: None,
             autostart: None,
             autostart_busy: false,
             autostart_error: None,
@@ -330,6 +368,15 @@ impl AppState {
         });
         if self.cfg.host.enabled {
             self.host_start(cx);
+        }
+        if let Some(et) = self.platform.easytier.clone() {
+            let tx = self.tx.clone();
+            let cfg = self.cfg.easytier.clone();
+            self.easytier_busy = true;
+            let _ = std::thread::Builder::new().name("easytier-init".into()).spawn(move || {
+                let res = if cfg.enabled { et.apply(&cfg) } else { Ok(et.status()) };
+                let _ = tx.unbounded_send(Msg::EasyTierUpdated(res));
+            });
         }
         self.watch_permissions(cx);
         if self.permission_needed() {
@@ -376,6 +423,32 @@ impl AppState {
                         LogExport::Done(path)
                     }
                     Err(e) => LogExport::Failed(e),
+                }
+            }
+            Msg::DoctorDone(r) => {
+                self.doctor = match r {
+                    Ok(text) => DoctorState::Done(text),
+                    Err(e) => DoctorState::Failed(e),
+                };
+            }
+            Msg::RelayProbeDone(r) => {
+                self.relay_probe = match r {
+                    Ok((ranked_custom, report)) => RelayProbeState::Done { ranked_custom, report },
+                    Err(e) => RelayProbeState::Failed(e),
+                };
+            }
+            Msg::EasyTierUpdated(r) => {
+                self.easytier_busy = false;
+                match r {
+                    Ok(st) => {
+                        self.easytier_error = st.error.clone();
+                        self.easytier_status = st;
+                    }
+                    Err(e) => {
+                        self.easytier_error = Some(e.clone());
+                        self.easytier_status.state = crate::EasyTierState::Error;
+                        self.easytier_status.error = Some(e);
+                    }
                 }
             }
             Msg::WakeTick { addr, port, elapsed } => {
@@ -456,6 +529,9 @@ impl AppState {
                 h.stop();
             }
         }
+        if let Some(et) = &self.platform.easytier {
+            et.stop();
+        }
         self.cfg.save();
         // After this update: quitting closes windows, whose callbacks read AppState.
         cx.defer(|cx| cx.quit());
@@ -490,6 +566,84 @@ impl AppState {
         self.message = Some(Message { error, text: text.into() });
     }
 
+    /// 网络诊断: probes UDP NAT traversal, proxy Fake-IP and relay latency in the background.
+    pub fn start_doctor(&mut self) {
+        if matches!(self.doctor, DoctorState::Running) {
+            return;
+        }
+        let Some(run) = self.platform.run_doctor.clone() else {
+            self.doctor = DoctorState::Failed("当前平台暂不支持网络诊断".into());
+            return;
+        };
+        self.doctor = DoctorState::Running;
+        let relays = self.cfg.host.p2p_relay_urls.clone();
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("net-doctor".into()).spawn(move || {
+            let r = run(relays);
+            let _ = tx.unbounded_send(Msg::DoctorDone(r));
+        });
+        if let Err(e) = spawned {
+            self.doctor = DoctorState::Failed(e.to_string());
+        }
+    }
+
+    /// 设置 → P2P 设置 → 测速并排序.
+    pub fn start_relay_probe(&mut self, custom_urls: Vec<String>, include_defaults: bool) {
+        if matches!(self.relay_probe, RelayProbeState::Running) {
+            return;
+        }
+        let Some(probe) = self.platform.probe_relays.clone() else {
+            self.relay_probe = RelayProbeState::Failed("当前平台暂不支持中继测速".into());
+            return;
+        };
+        self.relay_probe = RelayProbeState::Running;
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("relay-probe".into()).spawn(move || {
+            let r = probe(custom_urls, include_defaults);
+            let _ = tx.unbounded_send(Msg::RelayProbeDone(r));
+        });
+        if let Err(e) = spawned {
+            self.relay_probe = RelayProbeState::Failed(e.to_string());
+        }
+    }
+
+    pub fn apply_easytier(&mut self, cfg: EasyTierConfig) {
+        let Some(et) = self.platform.easytier.clone() else {
+            self.easytier_error = Some("当前平台暂不支持 EasyTier 插件".into());
+            return;
+        };
+        self.cfg.easytier = cfg.clone();
+        self.cfg.save();
+        self.easytier_busy = true;
+        self.easytier_error = None;
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("easytier-apply".into()).spawn(move || {
+            let r = et.apply(&cfg);
+            let _ = tx.unbounded_send(Msg::EasyTierUpdated(r));
+        });
+        if let Err(e) = spawned {
+            self.easytier_busy = false;
+            self.easytier_error = Some(e.to_string());
+        }
+    }
+
+    pub fn refresh_easytier(&mut self) {
+        let Some(et) = self.platform.easytier.clone() else { return };
+        if self.easytier_busy {
+            return;
+        }
+        self.easytier_busy = true;
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("easytier-status".into()).spawn(move || {
+            let st = et.status();
+            let _ = tx.unbounded_send(Msg::EasyTierUpdated(Ok(st)));
+        });
+        if let Err(e) = spawned {
+            self.easytier_busy = false;
+            self.easytier_error = Some(e.to_string());
+        }
+    }
+
     /// 导出日志: packs the logs into a zip on a background thread, then shows it in Explorer /
     /// Finder.
     pub fn export_logs(&mut self) {
@@ -512,14 +666,19 @@ impl AppState {
     fn diagnostics_text(&self) -> String {
         let v = &self.cfg.settings;
         let mut s = format!(
-            "允许被控：{}，端口 {}\n控制设置：{:?} {} fps {:?} {:?} 4:4:4={}\n",
+            "允许被控：{}，端口 {}\n控制设置：{:?} {} fps {:?} {:?} 4:4:4={}\n中继回退 N0：{}\nEasyTier：enabled={} state={:?} ip={} peers={}\n",
             if self.host_on { "开" } else { "关" },
             self.cfg.host.port,
             v.resolution,
             v.fps,
             v.quality,
             v.codec,
-            v.chroma_444
+            v.chroma_444,
+            self.cfg.host.p2p_relay_fallback,
+            self.cfg.easytier.enabled,
+            self.easytier_status.state,
+            self.easytier_status.local_ipv4.as_deref().unwrap_or("-"),
+            self.easytier_status.peers.len()
         );
         if let Some(e) = &self.host_error {
             s += &format!("被控端错误：{e}\n");
@@ -529,6 +688,15 @@ impl AppState {
         }
         if let Some(m) = &self.message {
             s += &format!("最近的提示：{}\n", m.text);
+        }
+        match &self.doctor {
+            DoctorState::Done(report) => {
+                s += &format!("\n--- 最近一次网络诊断 ---\n{report}\n");
+            }
+            DoctorState::Failed(err) => {
+                s += &format!("\n--- 最近一次网络诊断失败 ---\n{err}\n");
+            }
+            DoctorState::Idle | DoctorState::Running => {}
         }
         s
     }
@@ -574,6 +742,19 @@ impl AppState {
         }
         let native = self.native_size(Some(&(addr.clone(), port)));
         let host_os = self.found_for(&addr, port).map(|f| f.os);
+        let mut p2p_hints = Vec::new();
+        if let Target::P2p { endpoint_id, .. } = &target {
+            for f in &self.found {
+                if let Some((id, udp_port)) = &f.p2p {
+                    if id == endpoint_id && *udp_port > 0 {
+                        let sa = std::net::SocketAddr::from((f.addr, *udp_port));
+                        if !p2p_hints.contains(&sa) {
+                            p2p_hints.push(sa);
+                        }
+                    }
+                }
+            }
+        }
         Ok(SessionRequest {
             wan,
             addr,
@@ -587,6 +768,9 @@ impl AppState {
             size_override: None,
             bitrate_override: None,
             screen: None,
+            parent_token: None,
+            popout: false,
+            p2p_hints,
         })
     }
 

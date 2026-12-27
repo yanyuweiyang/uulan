@@ -282,6 +282,267 @@ unsafe fn compile_rotate_shader(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> 
     Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
 }
 
+/// GPU 3D pixel-shader converter: BGRA -> NV12 (BT.709 studio range) off the GPU Video Engine.
+struct Nv12Converter {
+    vs: ID3D11VertexShader,
+    ps_y: ID3D11PixelShader,
+    ps_uv: ID3D11PixelShader,
+    params: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    srvs: HashMap<usize, ID3D11ShaderResourceView>,
+    ring: Vec<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11RenderTargetView)>,
+    out_size: (u32, u32),
+    next: usize,
+}
+
+#[repr(C)]
+struct Nv12Params {
+    /// x = turns (0..=3), y = 1/out_w, z = 1/out_h, w = 0
+    info: [f32; 4],
+}
+
+const NV12_SHADER: &str = r#"
+Texture2D<float4> src : register(t0);
+SamplerState smp : register(s0);
+
+cbuffer Params : register(b0) {
+    float4 info; // x = quarter-turns clockwise to upright, y = 1/out_w, z = 1/out_h, w = 0
+};
+
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VsOut vs(uint id : SV_VertexID) {
+    VsOut o;
+    float2 p = float2((id << 1) & 2, id & 2);
+    o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    o.uv = p;
+    return o;
+}
+
+float2 map_rot(float2 uv, int turns) {
+    if (turns == 1) return float2(uv.y, 1.0 - uv.x);
+    if (turns == 2) return float2(1.0 - uv.x, 1.0 - uv.y);
+    if (turns == 3) return float2(1.0 - uv.y, uv.x);
+    return uv;
+}
+
+float ps_y(VsOut i) : SV_Target {
+    int turns = int(info.x + 0.5);
+    float3 rgb = src.SampleLevel(smp, map_rot(i.uv, turns), 0).rgb;
+    float y = (16.0 + 219.0 * dot(rgb, float3(0.2126, 0.7152, 0.0722))) / 255.0;
+    return saturate(y);
+}
+
+float2 ps_uv(VsOut i) : SV_Target {
+    int turns = int(info.x + 0.5);
+    float3 rgb = src.SampleLevel(smp, map_rot(i.uv, turns), 0).rgb;
+    float cb = (128.0 + 224.0 * dot(rgb, float3(-0.114572, -0.385428, 0.500000))) / 255.0;
+    float cr = (128.0 + 224.0 * dot(rgb, float3( 0.500000, -0.454153, -0.045847))) / 255.0;
+    return saturate(float2(cb, cr));
+}
+"#;
+
+unsafe fn compile_nv12_shader(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    let mut code = None;
+    let mut errors = None;
+    let r = D3DCompile(
+        NV12_SHADER.as_ptr() as *const _,
+        NV12_SHADER.len(),
+        PCSTR::null(),
+        None,
+        None,
+        entry,
+        target,
+        0,
+        0,
+        &mut code,
+        Some(&mut errors),
+    );
+    if let Err(e) = r {
+        let msg = errors
+            .map(|b: ID3DBlob| {
+                String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()))
+                    .into_owned()
+            })
+            .unwrap_or_default();
+        return Err(anyhow!("compiling NV12 shader: {e} {msg}"));
+    }
+    let b = code.ok_or_else(|| anyhow!("no NV12 shader code"))?;
+    Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
+}
+
+impl Nv12Converter {
+    unsafe fn new(device: &ID3D11Device) -> Result<Self> {
+        let support = device.CheckFormatSupport(DXGI_FORMAT_NV12).unwrap_or(0);
+        if support & D3D11_FORMAT_SUPPORT_RENDER_TARGET.0 as u32 == 0 {
+            return Err(anyhow!("device does not support NV12 render targets"));
+        }
+        let vs_code = compile_nv12_shader(s!("vs"), s!("vs_4_0"))?;
+        let py_code = compile_nv12_shader(s!("ps_y"), s!("ps_4_0"))?;
+        let puv_code = compile_nv12_shader(s!("ps_uv"), s!("ps_4_0"))?;
+        let mut vs = None;
+        device.CreateVertexShader(&vs_code, None, Some(&mut vs)).context("NV12 vs")?;
+        let mut ps_y = None;
+        device.CreatePixelShader(&py_code, None, Some(&mut ps_y)).context("NV12 ps_y")?;
+        let mut ps_uv = None;
+        device.CreatePixelShader(&puv_code, None, Some(&mut ps_uv)).context("NV12 ps_uv")?;
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<Nv12Params>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut params = None;
+        device.CreateBuffer(&cb_desc, None, Some(&mut params)).context("NV12 cbuffer")?;
+        let sd = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        device.CreateSamplerState(&sd, Some(&mut sampler)).context("NV12 sampler")?;
+        Ok(Self {
+            vs: vs.unwrap(),
+            ps_y: ps_y.unwrap(),
+            ps_uv: ps_uv.unwrap(),
+            params: params.unwrap(),
+            sampler: sampler.unwrap(),
+            srvs: HashMap::new(),
+            ring: Vec::new(),
+            out_size: (0, 0),
+            next: 0,
+        })
+    }
+
+    unsafe fn ensure_ring(&mut self, device: &ID3D11Device, out_size: (u32, u32)) -> Result<()> {
+        if self.out_size == out_size && !self.ring.is_empty() {
+            return Ok(());
+        }
+        self.ring.clear();
+        self.out_size = out_size;
+        self.next = 0;
+        let mut ring = Vec::with_capacity(RING);
+        for _ in 0..RING {
+            let mut td = D3D11_TEXTURE2D_DESC {
+                Width: out_size.0,
+                Height: out_size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            if device.CreateTexture2D(&td, None, Some(&mut tex)).is_err() {
+                td.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                device.CreateTexture2D(&td, None, Some(&mut tex)).context("NV12 shader output tex")?;
+            }
+            let tex = tex.unwrap();
+            let mk_rtv = |fmt: DXGI_FORMAT| -> Result<ID3D11RenderTargetView> {
+                let rd = D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+                    },
+                };
+                let mut rtv = None;
+                device.CreateRenderTargetView(&tex, Some(&rd), Some(&mut rtv)).context("NV12 plane RTV")?;
+                Ok(rtv.unwrap())
+            };
+            let rtv_y = mk_rtv(DXGI_FORMAT_R8_UNORM)?;
+            let rtv_uv = mk_rtv(DXGI_FORMAT_R8G8_UNORM)?;
+            ring.push((tex, rtv_y, rtv_uv));
+        }
+        self.ring = ring;
+        Ok(())
+    }
+
+    unsafe fn convert(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        out_size: (u32, u32),
+        turns: u8,
+    ) -> Result<ID3D11Texture2D> {
+        let mut sdesc = D3D11_TEXTURE2D_DESC::default();
+        src.GetDesc(&mut sdesc);
+        if sdesc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 {
+            return Err(anyhow!("capture source lacks SHADER_RESOURCE"));
+        }
+        self.ensure_ring(device, out_size)?;
+        let key = src.as_raw() as usize;
+        if !self.srvs.contains_key(&key) {
+            if self.srvs.len() > 16 {
+                self.srvs.clear();
+            }
+            let mut srv = None;
+            device.CreateShaderResourceView(src, None, Some(&mut srv)).context("NV12 src SRV")?;
+            self.srvs.insert(key, srv.unwrap());
+        }
+        let srv = self.srvs[&key].clone();
+        let (tex, rtv_y, rtv_uv) = self.ring[self.next].clone();
+        self.next = (self.next + 1) % self.ring.len();
+
+        let params = Nv12Params {
+            info: [turns as f32, 1.0 / out_size.0.max(1) as f32, 1.0 / out_size.1.max(1) as f32, 0.0],
+        };
+        ctx.UpdateSubresource(&self.params, 0, None, &params as *const _ as *const _, 0, 0);
+        ctx.IASetInputLayout(None);
+        ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.VSSetShader(&self.vs, None);
+        ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
+        ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+        ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        ctx.RSSetState(None);
+        ctx.OMSetBlendState(None, None, 0xffff_ffff);
+        ctx.OMSetDepthStencilState(None, 0);
+
+        // Pass 1: full-res Y plane (R8_UNORM).
+        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: out_size.0 as f32,
+            Height: out_size.1 as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]));
+        ctx.OMSetRenderTargets(Some(&[Some(rtv_y)]), None);
+        ctx.PSSetShader(&self.ps_y, None);
+        ctx.Draw(3, 0);
+
+        // Pass 2: half-res UV plane (R8G8_UNORM).
+        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: (out_size.0 / 2).max(1) as f32,
+            Height: (out_size.1 / 2).max(1) as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }]));
+        ctx.OMSetRenderTargets(Some(&[Some(rtv_uv)]), None);
+        ctx.PSSetShader(&self.ps_uv, None);
+        ctx.Draw(3, 0);
+
+        // Unbind RTV/SRV before handing texture to the encoder.
+        ctx.OMSetRenderTargets(None, None);
+        ctx.PSSetShaderResources(0, Some(&[None]));
+        ctx.Flush();
+        Ok(tex)
+    }
+}
+
 /// GPU pixel-shader rotator that blits a rotated desktop surface directly into the composite canvas.
 struct GpuRotator {
     vs: ID3D11VertexShader,
@@ -411,6 +672,8 @@ pub struct Capture {
     /// True when `src` came from GDI snapshot (already rotated to desktop orientation).
     src_rotated: bool,
     vp: Option<Vp>,
+    nv12_conv: Option<Nv12Converter>,
+    nv12_conv_failed: bool,
     pub vendor: u32,
     pub adapter: String,
     /// Desktop size of the monitor (rotated, physical pixels).
@@ -438,6 +701,16 @@ impl Capture {
     }
 
     pub(super) fn open(d: &Display, force_wgc: bool) -> Result<Capture> {
+        Self::open_inner(d, force_wgc, false)
+    }
+
+    /// Opens capture on a dedicated D3D11 device rather than sharing the cached global `DEVICE`,
+    /// so concurrent popout sessions do not contend on one immediate context.
+    pub(super) fn open_isolated(d: &Display, force_wgc: bool) -> Result<Capture> {
+        Self::open_inner(d, force_wgc, true)
+    }
+
+    fn open_inner(d: &Display, force_wgc: bool, isolated: bool) -> Result<Capture> {
         unsafe {
             let t0 = Instant::now();
             let (adapter, output) = displays::open(d)
@@ -446,8 +719,23 @@ impl Capture {
             let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
             let luid = ((desc.AdapterLuid.HighPart as i64) << 32) | desc.AdapterLuid.LowPart as i64;
             let want_video = !super::encoder::software_forced();
-            let (device, ctx, reused, has_video) =
-                device_for(&adapter, luid, want_video).map_err(|e| super::reason::no_gpu(&name, &e))?;
+            let (device, ctx, reused, has_video) = if isolated {
+                let (d, c, video) = match want_video.then(|| create_device(&adapter, true)) {
+                    Some(Ok((d, c))) => (d, c, true),
+                    Some(Err(e)) => {
+                        super::log(format!("isolated capture: no D3D11 video support ({e:#}), CPU converts"));
+                        let (d, c) = create_device(&adapter, false)?;
+                        (d, c, false)
+                    }
+                    None => {
+                        let (d, c) = create_device(&adapter, false)?;
+                        (d, c, false)
+                    }
+                };
+                (d, c, false, video)
+            } else {
+                device_for(&adapter, luid, want_video).map_err(|e| super::reason::no_gpu(&name, &e))?
+            };
             let t1 = Instant::now();
             let video = match (want_video && has_video).then(|| (device.cast::<ID3D11VideoDevice>(), ctx.cast::<ID3D11VideoContext>())) {
                 Some((Ok(vdev), Ok(vctx))) => Some((vdev, vctx)),
@@ -484,6 +772,8 @@ impl Capture {
                 nv12: Vec::new(),
                 src_rotated: false,
                 vp: None,
+                nv12_conv: None,
+                nv12_conv_failed: false,
                 vendor: desc.VendorId,
                 adapter: name,
                 native: ((r.right - r.left) as u32, (r.bottom - r.top) as u32),
@@ -657,6 +947,8 @@ impl Capture {
                 nv12: Vec::new(),
                 src_rotated: true,
                 vp: None,
+                nv12_conv: None,
+                nv12_conv_failed: false,
                 vendor: desc.VendorId,
                 adapter: name,
                 native: (vw, vh),
@@ -1727,6 +2019,39 @@ impl Capture {
         unsafe {
             let (sw, sh) = self.src.as_ref().map(|s| (s.1, s.2)).ok_or_else(|| anyhow!("no desktop image yet"))?;
             self.update_pointer(w, h);
+            // Prefer the 3D pixel-shader converter for NV12 to keep the GPU Video Engine free for NVENC/QSV.
+            if !chroma_444 && !self.nv12_conv_failed {
+                if self.nv12_conv.is_none() {
+                    match Nv12Converter::new(&self.device) {
+                        Ok(c) => self.nv12_conv = Some(c),
+                        Err(e) => {
+                            super::log(format!("capture: NV12 3D shader unavailable ({e:#}), using VideoProcessor"));
+                            self.nv12_conv_failed = true;
+                        }
+                    }
+                }
+                if let Some(conv) = self.nv12_conv.as_mut() {
+                    let src_tex = self.src.as_ref().unwrap().0.clone();
+                    let turns = if self.src_rotated {
+                        0
+                    } else {
+                        match self.rotation {
+                            DXGI_MODE_ROTATION_ROTATE90 => 1,
+                            DXGI_MODE_ROTATION_ROTATE180 => 2,
+                            DXGI_MODE_ROTATION_ROTATE270 => 3,
+                            _ => 0,
+                        }
+                    };
+                    match conv.convert(&self.device, &self.ctx, &src_tex, (w, h), turns) {
+                        Ok(tex) => return Ok(tex),
+                        Err(e) => {
+                            super::log(format!("capture: NV12 3D shader convert failed ({e:#}), falling back to VideoProcessor"));
+                            self.nv12_conv = None;
+                            self.nv12_conv_failed = true;
+                        }
+                    }
+                }
+            }
             let vctx = self.video.as_ref().map(|v| v.1.clone()).ok_or_else(|| anyhow!("no GPU video processor"))?;
             let format = if chroma_444 { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 };
             let rotated = self.src_rotated;
@@ -2015,5 +2340,14 @@ mod tests {
         eprintln!("used_gpu_rotator={used_shader}, fallback_staging={fallback_staging}");
         assert!(used_shader || comp.outputs.iter().all(|o| !matches!(o.rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE180 | DXGI_MODE_ROTATION_ROTATE270)), "expected GpuRotator to be active");
         assert!(!fallback_staging, "unexpected staging fallback on same-adapter composite");
+    }
+
+    #[test]
+    fn nv12_converter_shaders_compile() {
+        unsafe {
+            assert!(!compile_nv12_shader(s!("vs"), s!("vs_4_0")).unwrap().is_empty());
+            assert!(!compile_nv12_shader(s!("ps_y"), s!("ps_4_0")).unwrap().is_empty());
+            assert!(!compile_nv12_shader(s!("ps_uv"), s!("ps_4_0")).unwrap().is_empty());
+        }
     }
 }

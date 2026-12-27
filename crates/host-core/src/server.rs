@@ -90,6 +90,8 @@ impl LoginLimits {
     }
 }
 
+pub const MAX_AUX_SESSIONS: usize = 4;
+
 pub struct Server {
     pub opts: Options,
     pub host: Arc<dyn Host>,
@@ -102,6 +104,8 @@ pub struct Server {
     /// What a refused viewer is told.
     off_reason: Mutex<String>,
     current: Mutex<Option<Arc<Session>>>,
+    aux: Mutex<HashMap<u32, Arc<Session>>>,
+    p2p_hint: Arc<Mutex<Option<(String, u16)>>>,
     on_status: Mutex<Option<StatusFn>>,
     pub(crate) tlog: Option<Arc<TelemetryLog>>,
 }
@@ -126,6 +130,8 @@ impl Server {
             enabled: enabled.clone(),
             off_reason: Mutex::new(reason::host_off(who)),
             current: Mutex::new(None),
+            aux: Mutex::new(HashMap::new()),
+            p2p_hint: Arc::new(Mutex::new(None)),
             on_status: Mutex::new(None),
             tlog: opts.telemetry_log.clone().map(TelemetryLog::open),
             opts: Options { port: tcp_port, ..opts },
@@ -178,26 +184,69 @@ impl Server {
         self.current.lock().unwrap().as_ref().is_some_and(|c| Arc::ptr_eq(c, s))
     }
 
-    /// A session whose password checked out becomes the active one; the old viewer gets Bye.
+    /// A session whose password checked out becomes the active one; the old viewer (and its aux
+    /// popout windows) get Bye.
     pub(crate) fn activate(&self, s: &Arc<Session>) {
         let old = self.current.lock().unwrap().replace(s.clone());
+        let aux = self.drain_aux();
         if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, s)) {
             old.stop("replaced by a new connection", BYE_REPLACED);
+        }
+        for a in aux {
+            a.stop("primary session replaced", BYE_REPLACED);
+        }
+    }
+
+    pub(crate) fn register_aux(&self, parent_token: u32, ip: Ipv4Addr, s: &Arc<Session>) -> Result<(), &'static str> {
+        let cur = self.current.lock().unwrap();
+        let Some(parent) = cur.as_ref().filter(|p| p.token() == parent_token && p.ip == ip) else {
+            return Err("主会话不存在或来源不匹配，无法打开副窗");
+        };
+        if parent.is_handoff_active() {
+            return Err("单应用接力进行中，暂不支持打开副窗");
+        }
+        let mut aux = self.aux.lock().unwrap();
+        if aux.len() >= MAX_AUX_SESSIONS {
+            return Err("已达到最大副窗数量上限（4）");
+        }
+        aux.insert(s.token(), s.clone());
+        Ok(())
+    }
+
+    fn drain_aux(&self) -> Vec<Arc<Session>> {
+        self.aux.lock().unwrap().drain().map(|(_, s)| s).collect()
+    }
+
+    pub(crate) fn stop_all_aux(&self, why: &str, bye: u8) {
+        for a in self.drain_aux() {
+            a.stop(why, bye);
         }
     }
 
     pub(crate) fn release_before_display_setup(&self, req: &DisplayRequest) {
         if let Some(old) = self.current().filter(|s| s.blocks_display_setup(req)) {
             old.stop("replaced by a new connection", BYE_REPLACED);
+            old.wait_cleanup(std::time::Duration::from_secs(8));
         }
     }
 
     /// Session `s` is over (once or more: the first time counts).
     pub(crate) fn finished(&self, s: &Session) {
-        let mut cur = self.current.lock().unwrap();
-        if cur.as_ref().is_some_and(|c| std::ptr::eq(Arc::as_ptr(c), s)) {
-            *cur = None;
-            drop(cur);
+        let (was_primary, aux_to_stop) = {
+            let mut cur = self.current.lock().unwrap();
+            if cur.as_ref().is_some_and(|c| std::ptr::eq(Arc::as_ptr(c), s)) {
+                *cur = None;
+                let aux = self.drain_aux();
+                (true, aux)
+            } else {
+                self.aux.lock().unwrap().remove(&s.token());
+                (false, Vec::new())
+            }
+        };
+        for a in aux_to_stop {
+            a.stop("primary session ended", BYE_CLOSED_ON_HOST);
+        }
+        if was_primary {
             self.status(None);
         }
     }
@@ -250,10 +299,19 @@ impl Server {
         }
     }
 
-    /// Disconnects the current viewer (from the host's UI).
+    /// Disconnects the current viewer and all its auxiliary popout windows.
+    /// Updates the optional P2P `(endpoint_id, iroh_udp_port)` trailer advertised in `D_REPLY`.
+    pub fn set_p2p_hint(&self, hint: Option<(String, u16)>) {
+        *self.p2p_hint.lock().unwrap() = hint;
+    }
+
     pub fn disconnect(&self) {
+        let aux = self.drain_aux();
         if let Some(s) = self.current() {
             s.stop("disconnected on the host", BYE_CLOSED_ON_HOST);
+        }
+        for a in aux {
+            a.stop("disconnected on the host", BYE_CLOSED_ON_HOST);
         }
     }
 
@@ -266,8 +324,13 @@ impl Server {
 }
 
 /// The discovery reply: version, TCP port, name, displays; then this computer's IPv4 addresses
-/// with their link kind (1 wired, 2 Wi-Fi), then the OS.
+/// with their link kind (1 wired, 2 Wi-Fi), then the OS, optional MAC, and optional P2P hint.
 pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
+    discovery_reply_with_p2p(host, tcp_port, None)
+}
+
+/// Same as [`discovery_reply`], optionally appending `(endpoint_id, iroh_udp_port)` for LAN fast-path.
+pub fn discovery_reply_with_p2p(host: &dyn Host, tcp_port: u16, p2p_hint: Option<&(String, u16)>) -> Vec<u8> {
     let mut w = Writer::with_capacity(256);
     w.udp_header(D_REPLY, 0, 0).u16(VERSION).u16(tcp_port).str8(&host.name());
     write_displays(&mut w, &host.displays());
@@ -277,8 +340,17 @@ pub fn discovery_reply(host: &dyn Host, tcp_port: u16) -> Vec<u8> {
         w.bytes(&ip.octets()).u8(kind);
     }
     w.u8(host.os());
-    if let Some(mac) = host.primary_mac() {
-        w.u8(1).bytes(&mac);
+    match (host.primary_mac(), p2p_hint) {
+        (Some(mac), Some((id, port))) if !id.is_empty() && *port > 0 => {
+            w.u8(1).bytes(&mac).u8(1).str8(id).u16(*port);
+        }
+        (Some(mac), _) => {
+            w.u8(1).bytes(&mac);
+        }
+        (None, Some((id, port))) if !id.is_empty() && *port > 0 => {
+            w.u8(0).u8(1).str8(id).u16(*port);
+        }
+        (None, _) => {}
     }
     w.0
 }
@@ -288,7 +360,7 @@ fn start_discovery(server: &Arc<Server>, port: u16, tcp_port: u16) -> Result<()>
     let _ = s.set_reuse_address(true);
     s.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into())?;
     let sock: UdpSocket = s.into();
-    let (host, enabled) = (server.host.clone(), server.enabled.clone());
+    let (host, enabled, p2p_hint) = (server.host.clone(), server.enabled.clone(), server.p2p_hint.clone());
     std::thread::Builder::new().name("host-discovery".into()).spawn(move || {
         let mut buf = [0u8; 512];
         loop {
@@ -297,7 +369,8 @@ fn start_discovery(server: &Arc<Server>, port: u16, tcp_port: u16) -> Result<()>
             if r.u16() != Some(MAGIC) || r.u8() != Some(D_REQUEST) || !enabled.load(Relaxed) {
                 continue;
             }
-            let _ = sock.send_to(&discovery_reply(&*host, tcp_port), from);
+            let hint = p2p_hint.lock().unwrap().clone();
+            let _ = sock.send_to(&discovery_reply_with_p2p(&*host, tcp_port, hint.as_ref()), from);
         }
     })?;
     Ok(())

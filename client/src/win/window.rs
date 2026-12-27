@@ -29,9 +29,10 @@ use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
@@ -50,8 +51,17 @@ pub(super) fn session_screen(req: &SessionRequest) -> Option<(u16, u16, u16)> {
     place::screen(&req.settings.window_places, place::Memory::new(&req.addr, req.port).host())
 }
 
+const MAX_POPOUTS: usize = 4;
+
+struct PopoutEntry {
+    display_id: u32,
+    ctl: SessionCtl,
+    hwnd: Arc<AtomicIsize>,
+    thread: Option<JoinHandle<()>>,
+}
+
 pub struct Config {
-    pub tunnel: Option<uulan_p2p::P2pViewerTunnel>,
+    pub tunnel: Option<Arc<uulan_p2p::P2pViewerTunnel>>,
     pub req: SessionRequest,
     pub ctl: SessionCtl,
     pub shared: Arc<Shared>,
@@ -141,7 +151,9 @@ struct Ui {
     streams: Sender<Stream>,
     /// Current settings (changed from the menu).
     req: RefCell<SessionRequest>,
-    tunnel: Option<uulan_p2p::P2pViewerTunnel>,
+    popout: bool,
+    popouts: RefCell<Vec<PopoutEntry>>,
+    tunnel: Option<Arc<uulan_p2p::P2pViewerTunnel>>,
     /// Last request that connected, to fall back to.
     good: RefCell<SessionRequest>,
     conn: RefCell<Option<Conn>>,
@@ -207,6 +219,10 @@ struct Ui {
     bar_size: Cell<(i32, i32)>,
     stats_short: RefCell<String>,
     notice: RefCell<Option<(String, Instant)>>,
+    /// Single-app handoff state, kept strictly isolated from manual `privacy`.
+    handoff: RefCell<crate::session::HandoffState>,
+    handoff_op_seq: Cell<u32>,
+    app_list_req_seq: Cell<u32>,
     /// Where the window was when it closed (remembered per host in the settings).
     place: place::Memory,
 }
@@ -327,7 +343,12 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
         // On the monitor, at the spot and size the window had when this host's (else the last)
         // session closed; centered on the primary monitor at the default size if there is none
         // or that monitor is gone. Created right there, so it starts with that monitor's DPI.
-        let place = place::Memory::new(&cfg.req.addr, cfg.req.port);
+        let popout = cfg.req.popout;
+        let place = if popout {
+            place::Memory::new(&format!("{}#d{}", cfg.req.addr, cfg.req.display_id), cfg.req.port)
+        } else {
+            place::Memory::new(&cfg.req.addr, cfg.req.port)
+        };
         let start = place::start(&cfg.req.settings.window_places, place.host(), |work, dpi| default_size(video, work, dpi));
         let (x, y, w, h) = start.as_ref().map_or((CW_USEDEFAULT, CW_USEDEFAULT, 800, 600), |s| {
             (s.rect.left, s.rect.top, s.rect.right - s.rect.left, s.rect.bottom - s.rect.top)
@@ -418,6 +439,8 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             }))
         };
         let ui = Rc::new(Ui {
+            popout,
+            popouts: RefCell::new(Vec::new()),
             tunnel: cfg.tunnel,
             hwnd,
             video_wnd,
@@ -490,6 +513,9 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             bar_size: Cell::new((0, 0)),
             stats_short: RefCell::new(String::new()),
             notice: RefCell::new(None),
+            handoff: RefCell::new(crate::session::HandoffState::default()),
+            handoff_op_seq: Cell::new(0),
+            app_list_req_seq: Cell::new(0),
             place,
         });
         UI.with(|u| *u.borrow_mut() = Some(ui.clone()));
@@ -578,11 +604,14 @@ impl Handle {
     }
 
     pub fn message_loop(mut self) -> Outcome {
-        super::HB_UI.store(crate::net::now_us(), Relaxed);
+        let is_popout = ui().is_some_and(|u| u.popout);
+        if !is_popout {
+            super::HB_UI.store(crate::net::now_us(), Relaxed);
+        }
         unsafe {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                if super::browse::pre_translate(&msg) {
+                if !is_popout && (super::browse::pre_translate(&msg) || super::app_picker::pre_translate(&msg)) {
                     continue;
                 }
                 let _ = TranslateMessage(&msg);
@@ -715,14 +744,14 @@ impl Ui {
             stats: stats.clone(),
             input: input.clone(),
         });
-        *self.shared.audio.lock().unwrap() = info.audio.then_some(audio);
-        if info.clipboard != self.clip_listening.get() {
+        *self.shared.audio.lock().unwrap() = if self.popout { None } else { info.audio.then_some(audio) };
+        if !self.popout && info.clipboard != self.clip_listening.get() {
             clipboard::listen(self.hwnd, info.clipboard);
             self.clip_listening.set(info.clipboard);
             self.clip_seq.set(clipboard::sequence());
         }
         self.announced_file_seq.set(None);
-        self.watch.borrow_mut().set_files(info.clipboard && info.file_clip_bidir);
+        self.watch.borrow_mut().set_files(!self.popout && info.clipboard && info.file_clip_bidir);
         self.watch.borrow_mut().reset();
         self.local_shelf.clear();
         self.video.set((info.width, info.height));
@@ -737,24 +766,31 @@ impl Ui {
         self.bye.set(None);
         *self.host_error.borrow_mut() = None;
         self.last_mouse.set(None);
-        if let Some(mode) = self.privacy.get().reapply() {
-            input.privacy(mode, self.privacy.get().screen); // the host turned it off with the old session
-        }
-        *self.ctl.host_os.lock().unwrap() = Some(info.host_os);
-        self.ctl.notify();
-        let rev = self.ctl.privacy_image_rev.load(Relaxed);
-        if rev != self.last_privacy_rev.get() {
-            self.last_privacy_rev.set(rev);
-            input.sync_privacy_image();
+        if !self.popout {
+            if let Some(mode) = self.privacy.get().reapply() {
+                input.privacy(mode, self.privacy.get().screen); // the host turned it off with the old session
+            }
+            *self.ctl.host_os.lock().unwrap() = Some(info.host_os);
+            self.ctl.notify();
+            let rev = self.ctl.privacy_image_rev.load(Relaxed);
+            if rev != self.last_privacy_rev.get() {
+                self.last_privacy_rev.set(rev);
+                input.sync_privacy_image();
+            }
         }
         *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, _closer: closer });
-        self.sync_local_files_if_needed();
+        if !self.popout {
+            self.sync_local_files_if_needed();
+        }
         self.refresh_cursor();
         self.update_title();
         self.update_bar();
     }
 
     fn drop_conn(&self) {
+        if !self.popout {
+            self.close_all_popouts(false);
+        }
         self.host_frozen.set(false);
         if let Some(c) = self.conn.borrow_mut().take() {
             c.input.release_all();
@@ -765,16 +801,110 @@ impl Ui {
         self.file_jobs.borrow_mut().clear();
         *self.pending_host_clip.borrow_mut() = None;
         // Files the host copied can't be pasted from this session any more, nor its files browsed.
-        self.ole_clip.withdraw();
-        self.local_shelf.clear();
-        self.announced_file_seq.set(None);
-        self.watch.borrow_mut().reset();
-        self.latest_local_clip_id.set(0);
-        super::browse::close();
+        if !self.popout {
+            self.handoff.borrow_mut().reset();
+            self.ole_clip.withdraw();
+            self.local_shelf.clear();
+            self.announced_file_seq.set(None);
+            self.watch.borrow_mut().reset();
+            self.latest_local_clip_id.set(0);
+            super::browse::close();
+            super::app_picker::close();
+        }
         *self.shared.audio.lock().unwrap() = None;
         self.buttons.set(0);
         self.clear_pending_mouse();
         self.last_mouse_sent_at.set(None);
+    }
+
+    fn open_popout(&self, display_idx: usize) {
+        if self.popout {
+            return;
+        }
+        if self.handoff.borrow().is_active() {
+            self.set_notice("单应用接力进行中，请先点击「归还应用」再打开副窗");
+            return;
+        }
+        let Some((parent_token, display)) = self
+            .conn
+            .borrow()
+            .as_ref()
+            .and_then(|c| Some((c.info.token, c.info.displays.get(display_idx)?.clone())))
+        else {
+            return;
+        };
+        {
+            let mut popouts = self.popouts.borrow_mut();
+            let mut alive = Vec::with_capacity(popouts.len());
+            for mut e in popouts.drain(..) {
+                if e.thread.as_ref().is_some_and(|t| t.is_finished()) {
+                    if let Some(t) = e.thread.take() {
+                        let _ = t.join();
+                    }
+                } else {
+                    alive.push(e);
+                }
+            }
+            *popouts = alive;
+            if let Some(existing) = popouts.iter().find(|e| e.display_id == display.id) {
+                let h = existing.hwnd.load(Relaxed);
+                if h != 0 {
+                    unsafe {
+                        let hw = HWND(h as *mut _);
+                        if IsIconic(hw).as_bool() {
+                            let _ = ShowWindow(hw, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(hw);
+                    }
+                }
+                return;
+            }
+            if popouts.len() >= MAX_POPOUTS {
+                drop(popouts);
+                self.set_notice("最多同时打开 4 个独立副窗");
+                return;
+            }
+        }
+        let pop_req = self.req.borrow().for_popout(parent_token, &display);
+        let ctl = SessionCtl::default();
+        let hwnd_slot = Arc::new(AtomicIsize::new(0));
+        let hwnd_cb = hwnd_slot.clone();
+        let tunnel = self.tunnel.clone();
+        let ctl_thread = ctl.clone();
+        let display_name = display.name.clone();
+        let display_id = display.id;
+        match std::thread::Builder::new().name("popout".into()).spawn(move || {
+            let end = super::run_popout_session(pop_req, tunnel, ctl_thread, move |h| hwnd_cb.store(h, Relaxed));
+            if let Some(err) = end.error {
+                super::log_crumb(&format!("popout display={display_id} ended with error: {err}"));
+            }
+        }) {
+            Ok(thread) => {
+                self.popouts.borrow_mut().push(PopoutEntry { display_id, ctl, hwnd: hwnd_slot, thread: Some(thread) });
+                self.set_notice(&format!("正在独立窗口打开「{display_name}」…"));
+            }
+            Err(e) => {
+                self.set_notice(&format!("无法启动独立副窗：{e}"));
+            }
+        }
+    }
+
+    fn close_all_popouts(&self, join: bool) {
+        let entries: Vec<PopoutEntry> = self.popouts.borrow_mut().drain(..).collect();
+        for mut e in entries {
+            e.ctl.stop.store(true, Relaxed);
+            let h = e.hwnd.load(Relaxed);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(HWND(h as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            if join {
+                if let Some(t) = e.thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
     }
 
     fn start_connect(&self, tries: u32) {
@@ -813,7 +943,7 @@ impl Ui {
         self.pending.set(true);
         let shared = self.shared.clone();
         let hwnd = self.hwnd.0 as isize;
-        let (dial_host, dial_port) = crate::dial_addr(&req, self.tunnel.as_ref());
+        let (dial_host, dial_port) = crate::dial_addr(&req, self.tunnel.as_deref());
         params.wan = self.tunnel.is_some();
         let _ = std::thread::Builder::new().name("connect".into()).spawn(move || {
             let mut result = Err(String::from("cancelled"));
@@ -988,6 +1118,10 @@ impl Ui {
                     }
                 }
                 Event::Privacy(state) => {
+                    if self.handoff.borrow().is_active() {
+                        // Handoff-owned privacy belongs to HandoffState, not manual Privacy::reapply().
+                        continue;
+                    }
                     let mut p = self.privacy.get();
                     let (note, resend) = p.on_state(state);
                     self.privacy.set(p);
@@ -996,6 +1130,27 @@ impl Ui {
                     }
                     if let Some(n) = note {
                         self.set_notice(n);
+                    }
+                }
+                Event::AppList(reply) => {
+                    super::app_picker::on_list(&reply);
+                }
+                Event::AppState(st) => {
+                    let note = self.handoff.borrow_mut().on_state(&st);
+                    match st.phase {
+                        crate::proto::APP_PHASE_ATTACHED => {
+                            super::app_picker::close();
+                        }
+                        crate::proto::APP_PHASE_FAILED => {
+                            let msg = if st.message.is_empty() { "接力应用失败" } else { &st.message };
+                            super::app_picker::on_error(msg);
+                        }
+                        _ => {}
+                    }
+                    self.update_title();
+                    self.update_bar();
+                    if let Some(n) = note {
+                        self.set_notice(&n);
                     }
                 }
                 Event::Notice(text) => self.set_notice(&text),
@@ -1045,6 +1200,9 @@ impl Ui {
 
     /// Runs `job` on the file connection, opening it first if need be (off the UI thread).
     fn file_job(&self, job: FileJob) {
+        if self.popout {
+            return;
+        }
         let Some((gen, addr, token)) = self.conn.borrow().as_ref().map(|c| (c.gen, c.info.addr, c.info.token)) else {
             return self.set_notice("未连接，无法传输文件");
         };
@@ -1170,12 +1328,80 @@ impl Ui {
 
     /// 从对方下载…: needs a host that answers FILE_DIR.
     fn browse_files(&self) {
+        if self.popout {
+            return;
+        }
         let browse = self.conn.borrow().as_ref().map(|c| c.info.file_browse);
         match browse {
             Some(true) => self.file_job(FileJob::Browse),
             Some(false) => self.set_notice("对方的 uulan 版本较旧，不能浏览它的文件；请先更新对方，或在对方电脑上复制文件后用「接收对方复制的文件」"),
             None => self.set_notice("未连接，无法传输文件"),
         }
+    }
+
+    /// 接力应用…: opens the non-modal picker and asks the host for its visible top-level windows.
+    fn open_app_picker(&self) {
+        if self.popout {
+            return;
+        }
+        let check = self.conn.borrow().as_ref().map(|c| (c.info.caps, c.info.display_id));
+        let Some((caps, display_id)) = check else {
+            self.set_notice("未连接，无法接力应用");
+            return;
+        };
+        if caps & crate::proto::CAP_APP_HANDOFF == 0 {
+            self.set_notice("对方的 uulan 版本较旧，不支持单应用接力，请先更新被控端");
+            return;
+        }
+        if self.privacy.get().cover() || self.privacy.get().dark() {
+            self.set_notice("请先关闭当前的隐私屏或熄屏模式，再发起应用接力");
+            return;
+        }
+        if display_id == crate::proto::ALL_DISPLAYS {
+            self.set_notice("请先从「全部屏幕」切回单个显示器，再发起应用接力");
+            return;
+        }
+        let dark = !chrome::title_light();
+        super::app_picker::open(
+            self.hwnd,
+            dark,
+            Box::new(|| {
+                let Some(u) = ui() else { return 0 };
+                let req_id = u.app_list_req_seq.get().wrapping_add(1).max(1);
+                u.app_list_req_seq.set(req_id);
+                if let Some(i) = u.input() {
+                    i.send_app_list_req(req_id);
+                }
+                req_id
+            }),
+            Box::new(|item_id, title, privacy_mode| {
+                let Some(u) = ui() else { return };
+                u.close_all_popouts(false);
+                let op_id = u.handoff_op_seq.get().wrapping_add(1).max(1);
+                u.handoff_op_seq.set(op_id);
+                u.handoff.borrow_mut().begin_attach(op_id, title);
+                let screen = place::window_screen(u.hwnd);
+                if let Some(i) = u.input() {
+                    i.send_app_attach(op_id, item_id, privacy_mode, screen);
+                }
+                u.update_bar();
+            }),
+        );
+    }
+
+    /// 归还应用: returns the handed-off application to its original host monitor and ends handoff.
+    fn detach_app(&self) {
+        if self.popout || !self.handoff.borrow().is_active() {
+            return;
+        }
+        let op_id = self.handoff_op_seq.get().wrapping_add(1).max(1);
+        self.handoff_op_seq.set(op_id);
+        self.handoff.borrow_mut().begin_detach(op_id);
+        if let Some(i) = self.input() {
+            i.send_app_detach(op_id);
+        }
+        self.set_notice("正在归还应用并恢复对方显示器…");
+        self.update_bar();
     }
 
     /// Files were copied on the host: offered on this PC's clipboard (pasted on demand), or
@@ -1333,6 +1559,9 @@ impl Ui {
     }
 
     fn on_drop(&self, paths: Vec<PathBuf>) {
+        if self.popout {
+            return;
+        }
         if !paths.is_empty() {
             self.file_job(FileJob::Send(paths));
         }
@@ -1355,6 +1584,9 @@ impl Ui {
     /// Checks whether the local clipboard already holds files not yet announced to this host
     /// (called right after connecting and whenever the viewer window regains focus).
     fn sync_local_files_if_needed(&self) {
+        if self.popout {
+            return;
+        }
         if super::clipfiles::is_writing() {
             unsafe {
                 let _ = SetTimer(self.hwnd, TIMER_CLIP_RETRY, 10, None);
@@ -1438,6 +1670,9 @@ impl Ui {
     }
 
     fn on_clipboard_update(&self) {
+        if self.popout {
+            return;
+        }
         use crate::clip_watch::Copy;
         if super::clipfiles::is_writing() {
             unsafe {
@@ -1934,7 +2169,14 @@ impl Ui {
 
     /// Taskbar / Alt-Tab text; the stats live in the title bar we draw.
     fn update_title(&self) {
-        let title = format!("uulan — {}", self.host_name());
+        let title = {
+            let h = self.handoff.borrow();
+            if h.is_attached() && !h.title.is_empty() {
+                format!("{} · {} — uulan", h.title, self.host_name())
+            } else {
+                format!("uulan — {}", self.host_name())
+            }
+        };
         unsafe {
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
         }
@@ -1990,6 +2232,8 @@ impl Ui {
             game: self.game.get(),
             privacy: self.privacy.get(),
             transfers: self.transfers_active(),
+            popout: self.popout,
+            handoff_active: self.handoff.borrow().is_active(),
         };
         f(&st)
     }
@@ -2056,6 +2300,52 @@ impl Ui {
     }
 
     fn run_cmd(&self, cmd: Cmd) {
+        if self.popout
+            && matches!(
+                cmd,
+                Cmd::AllDisplays
+                    | Cmd::Audio
+                    | Cmd::Clipboard
+                    | Cmd::SendFiles
+                    | Cmd::SendFolder
+                    | Cmd::PullFiles
+                    | Cmd::BrowseFiles
+                    | Cmd::CancelFiles
+                    | Cmd::Privacy
+                    | Cmd::DisplayOff
+                    | Cmd::SuperScreen(_)
+                    | Cmd::PickPrivacyImage
+                    | Cmd::ClearPrivacyImage
+                    | Cmd::Power(_)
+                    | Cmd::PopoutDisplay(_)
+                    | Cmd::AppHandoff
+                    | Cmd::AppDetach
+            )
+        {
+            return;
+        }
+        if self.handoff.borrow().is_active()
+            && matches!(
+                cmd,
+                Cmd::Privacy
+                    | Cmd::DisplayOff
+                    | Cmd::SuperScreen(_)
+                    | Cmd::Display(_)
+                    | Cmd::AllDisplays
+                    | Cmd::PopoutDisplay(_)
+                    | Cmd::AppHandoff
+                    | Cmd::Resolution(_)
+                    | Cmd::Fps(_)
+                    | Cmd::Quality(_)
+                    | Cmd::Codec(_)
+                    | Cmd::Audio
+                    | Cmd::Clipboard
+                    | Cmd::Chroma444
+            )
+        {
+            self.set_notice("单应用接力进行中，请先点击「归还应用」再调整显示、隐私或重连类设置");
+            return;
+        }
         let conn_info = self.conn.borrow().as_ref().map(|c| (c.info.host_os, c.info.displays.clone()));
         let mut reconnect = false;
         {
@@ -2106,7 +2396,11 @@ impl Ui {
                 self.apply_viewport(Viewport::default());
                 self.set_notice("已重置为 100% 原始视野");
             }
+            Cmd::PopoutDisplay(k) => self.open_popout(k),
             Cmd::Disconnect => unsafe {
+                if !self.popout {
+                    self.close_all_popouts(false);
+                }
                 let _ = DestroyWindow(self.hwnd);
                 return;
             },
@@ -2119,12 +2413,17 @@ impl Ui {
             Cmd::SendFolder => self.pick_and_send(true),
             Cmd::PullFiles => self.file_job(FileJob::Pull),
             Cmd::BrowseFiles => self.browse_files(),
+            Cmd::AppHandoff => self.open_app_picker(),
+            Cmd::AppDetach => self.detach_app(),
             Cmd::CancelFiles => self.cancel_files(None),
             Cmd::Privacy | Cmd::DisplayOff => {
                 if let Some(i) = self.input() {
                     let mut p = self.privacy.get();
                     use crate::proto::{PRIVACY_MODE_COVER, PRIVACY_MODE_DISPLAYS_OFF};
                     let mode = if cmd == Cmd::DisplayOff { PRIVACY_MODE_DISPLAYS_OFF } else { PRIVACY_MODE_COVER };
+                    if mode == PRIVACY_MODE_DISPLAYS_OFF && !self.popout {
+                        self.close_all_popouts(false);
+                    }
                     let (send, note) = p.toggle(mode);
                     self.privacy.set(p);
                     self.set_notice(note);
@@ -2133,6 +2432,9 @@ impl Ui {
             }
             Cmd::SuperScreen(k) => {
                 if let (Some(i), Some((_, screen))) = (self.input(), crate::session::SUPER_SCREENS.get(k)) {
+                    if !self.popout {
+                        self.close_all_popouts(false);
+                    }
                     let mut p = self.privacy.get();
                     let (send, note) = p.super_screen(*screen);
                     self.privacy.set(p);
@@ -2670,6 +2972,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            if !ui.popout {
+                if let Some(Btn::Display(k)) = ui.title_hit(lo(lparam), hi(lparam)) {
+                    let supported = ui.conn.borrow().as_ref().is_some_and(|c| c.info.caps & crate::proto::CAP_POPOUT != 0);
+                    if supported {
+                        if let Ok(menu) = CreatePopupMenu() {
+                            add_item(menu, MF_STRING, 1, "在独立窗口打开");
+                            let mut pt = POINT { x: lo(lparam), y: hi(lparam) };
+                            let _ = ClientToScreen(hwnd, &mut pt);
+                            ui.menu_open.set(true);
+                            ui.focus_lost();
+                            let _ = SetForegroundWindow(hwnd);
+                            let picked = TrackPopupMenu(
+                                menu,
+                                TPM_RETURNCMD | TPM_NONOTIFY | TPM_TOPALIGN | TPM_LEFTALIGN,
+                                pt.x,
+                                pt.y,
+                                0,
+                                hwnd,
+                                None,
+                            )
+                            .0 as u32;
+                            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                            ui.menu_open.set(false);
+                            let _ = DestroyMenu(menu);
+                            ui.clip();
+                            if picked == 1 {
+                                ui.open_popout(k);
+                            }
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         // Caption buttons: handled here so DefWindowProc never draws classic ones.
         WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption_btn(wparam.0 as u32).is_some() => {
             ui.title_press.set(caption_btn(wparam.0 as u32));
@@ -2830,7 +3167,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_PING => {
-            super::HB_UI.store(crate::net::now_us(), Relaxed);
+            if !ui.popout {
+                super::HB_UI.store(crate::net::now_us(), Relaxed);
+            }
             LRESULT(0)
         }
         WM_APP_FILES => {
@@ -2877,15 +3216,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             ui.shared.quit.store(true, Relaxed);
+            if !ui.popout {
+                ui.close_all_popouts(true);
+                super::app_picker::close();
+            }
             // Remembered for this host's next session (the window still exists here).
             let fs = ui.saved.take();
             ui.place.capture(hwnd, fs.as_ref().map(|(_, wp)| wp));
             ui.saved.set(fs);
-            if ui.clip_listening.get() {
+            if !ui.popout && ui.clip_listening.get() {
                 clipboard::listen(hwnd, false);
             }
-            ui.ole_clip.shutdown();
-            ui.local_shelf.clear();
+            if !ui.popout {
+                ui.ole_clip.shutdown();
+                ui.local_shelf.clear();
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }

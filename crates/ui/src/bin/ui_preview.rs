@@ -35,6 +35,9 @@ fn main() {
         }),
         host: Some(Arc::new(FakeHost)),
         diagnostics: Arc::new(uulan_ui::Diagnostics::default),
+        run_doctor: None,
+        probe_relays: None,
+        easytier: None,
     };
     let mut cfg = Config::default();
     cfg.host.password = "735102".into();
@@ -69,6 +72,7 @@ fn main() {
         mac_via: "有线",
         os: OS_WINDOWS,
         mac: None,
+        p2p: None,
     }];
     let state = cx.update(|cx| cx.new(|cx| AppState::new_offline(platform, cfg, found, cx)));
     cx.update(|cx| AppState::retain_for_app(&state, cx));

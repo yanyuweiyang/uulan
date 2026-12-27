@@ -91,6 +91,49 @@ pub const T_SMALL_PACKETS: u8 = 0x27;
 pub const T_POWER_ACTION: u8 = 0x28;
 /// Host -> client: u8 frozen (1 = remote input paused by host HUD/hotkey, 0 = active).
 pub const T_INPUT_FROZEN: u8 = 0x29;
+/// Client -> host (auxiliary popout control connection): u32 parent_token + standard T_HELLO payload.
+pub const T_POPOUT_HELLO: u8 = 0x2A;
+/// Client -> host: u32 request_id (enumerate visible top-level windows for app handoff).
+pub const T_APP_LIST_REQ: u8 = 0x2B;
+/// Host -> client: u32 request_id, u8 status (0 = ok, 1 = err), u16 count, entries..., str16 msg.
+pub const T_APP_LIST: u8 = 0x2C;
+/// Client -> host: u32 operation_id, u8 action (APP_ACTION_*), optional attach payload.
+pub const T_APP_HANDOFF: u8 = 0x2D;
+/// Host -> client: u32 operation_id, u8 phase (APP_PHASE_*), u8 reason (APP_REASON_*),
+/// u8 effective_privacy (PRIVACY_*), str16 title, str16 msg.
+pub const T_APP_STATE: u8 = 0x2E;
+
+pub const APP_ACTION_DETACH: u8 = 0;
+pub const APP_ACTION_ATTACH: u8 = 1;
+
+pub const APP_ELEV_NORMAL: u8 = 0;
+pub const APP_ELEV_ELEVATED: u8 = 1;
+pub const APP_ELEV_UNKNOWN: u8 = 2;
+
+pub const APP_F_RESIZABLE: u8 = 1 << 0;
+
+pub const APP_PHASE_DETACHED: u8 = 0;
+pub const APP_PHASE_PREPARING: u8 = 1;
+pub const APP_PHASE_ATTACHED: u8 = 2;
+pub const APP_PHASE_RESTORING: u8 = 3;
+pub const APP_PHASE_EXITED: u8 = 4;
+pub const APP_PHASE_FAILED: u8 = 5;
+
+pub const APP_REASON_NONE: u8 = 0;
+pub const APP_REASON_USER_DETACH: u8 = 1;
+pub const APP_REASON_APP_EXITED: u8 = 2;
+pub const APP_REASON_HOST_HOTKEY: u8 = 3;
+pub const APP_REASON_INVALID_TARGET: u8 = 4;
+pub const APP_REASON_ELEVATED_DENIED: u8 = 5;
+pub const APP_REASON_DESKTOP_UNAVAILABLE: u8 = 6;
+pub const APP_REASON_PRIVACY_FAILED: u8 = 7;
+pub const APP_REASON_DISPLAY_SWITCH_FAILED: u8 = 8;
+pub const APP_REASON_BUSY_OR_CONFLICT: u8 = 9;
+pub const APP_REASON_RESTORE_INCOMPLETE: u8 = 10;
+
+pub const APP_LIST_MAX_ITEMS: usize = 128;
+pub const APP_TEXT_MAX_BYTES: usize = 512;
+pub const APP_LIST_MAX_PAYLOAD: usize = 256 * 1024;
 pub const POWER_LOCK: u8 = 0;
 pub const POWER_SLEEP: u8 = 1;
 pub const POWER_HIBERNATE: u8 = 2;
@@ -247,6 +290,8 @@ pub const U_MOUSE_REL: u8 = 0x17;
 pub const U_AUDIO: u8 = 0x18;
 pub const U_TELEMETRY: u8 = 0x19;
 pub const U_VIDEO_FEC: u8 = 0x1A;
+/// Reed-Solomon SIMD parity shard for a video frame (negotiated with `CAP_FEC_RS`).
+pub const U_VIDEO_FEC_RS: u8 = 0x1B;
 
 // LAN discovery (UDP, control port + 2)
 pub const D_REQUEST: u8 = 0x30;
@@ -300,8 +345,23 @@ pub const CAP_WAN_MODE: u32 = 1 << 23;
 pub const CAP_RIV: u32 = 1 << 24;
 /// P2P bridge sends each video frame on its own QUIC unidirectional stream (with RESET_STREAM on stale frames).
 pub const CAP_P2P_FRAME_STREAMS: u32 = 1 << 25;
-pub const EXT_CAPS_VIEWER: u32 =
-    CAP_ALL_DISPLAYS | CAP_POWER_CTL | CAP_CLIP_RICH | CAP_FILE_MGMT | CAP_HOST_HUD | CAP_FEC | CAP_RIV | CAP_P2P_FRAME_STREAMS;
+/// Reed-Solomon SIMD video FEC (`U_VIDEO_FEC_RS`), supersedes XOR FEC when negotiated on datagram paths.
+pub const CAP_FEC_RS: u32 = 1 << 26;
+/// Multi-monitor independent popout window support (`T_POPOUT_HELLO`).
+pub const CAP_POPOUT: u32 = 1 << 27;
+/// Single-app handoff support (`T_APP_LIST_REQ` / `T_APP_LIST` / `T_APP_HANDOFF` / `T_APP_STATE`).
+pub const CAP_APP_HANDOFF: u32 = 1 << 28;
+pub const EXT_CAPS_VIEWER: u32 = CAP_ALL_DISPLAYS
+    | CAP_POWER_CTL
+    | CAP_CLIP_RICH
+    | CAP_FILE_MGMT
+    | CAP_HOST_HUD
+    | CAP_FEC
+    | CAP_RIV
+    | CAP_P2P_FRAME_STREAMS
+    | CAP_FEC_RS
+    | CAP_POPOUT
+    | CAP_APP_HANDOFF;
 
 /// What a host that sends no capability field can do.
 pub fn legacy_caps(host_os: u8) -> u32 {
@@ -469,4 +529,253 @@ pub fn decode_rich_clipboard(body_after_format: &[u8]) -> Option<(String, Vec<u8
     let plain = String::from_utf8_lossy(r.bytes(plain_len)?).into_owned();
     let rich = r.rest().to_vec();
     (!rich.is_empty()).then_some((plain, rich))
+}
+
+/// Truncates a UTF-8 string to at most `max_bytes` on a character boundary.
+fn clamp_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut n = s.len().min(max_bytes);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+/// One candidate window returned in `T_APP_LIST`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppEntry {
+    pub item_id: u64,
+    pub hwnd: u64,
+    pub pid: u32,
+    pub elevation: u8,
+    pub flags: u8,
+    pub title: String,
+    pub exe: String,
+}
+
+/// Reply payload for `T_APP_LIST`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppListReply {
+    pub request_id: u32,
+    pub ok: bool,
+    pub items: Vec<AppEntry>,
+    pub message: String,
+}
+
+/// Request payload for `T_APP_HANDOFF`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppHandoffReq {
+    pub operation_id: u32,
+    pub action: u8,
+    pub item_id: u64,
+    pub privacy_mode: u8,
+    pub screen: Option<(u16, u16, u16)>,
+}
+
+/// State notification payload for `T_APP_STATE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppHandoffState {
+    pub operation_id: u32,
+    pub phase: u8,
+    pub reason: u8,
+    pub effective_privacy: u8,
+    pub title: String,
+    pub message: String,
+}
+
+pub fn encode_app_list(reply: &AppListReply) -> Vec<u8> {
+    let msg = clamp_utf8(&reply.message, APP_TEXT_MAX_BYTES);
+    let mut encoded_items: Vec<Vec<u8>> = Vec::new();
+    let base_overhead = 4 + 1 + 2 + 2 + msg.len();
+    let mut total = base_overhead;
+    for item in reply.items.iter().take(APP_LIST_MAX_ITEMS) {
+        let title = clamp_utf8(&item.title, APP_TEXT_MAX_BYTES);
+        let exe = clamp_utf8(&item.exe, APP_TEXT_MAX_BYTES);
+        let entry_len = 8 + 8 + 4 + 1 + 1 + 2 + title.len() + 2 + exe.len();
+        if total + entry_len > APP_LIST_MAX_PAYLOAD {
+            break;
+        }
+        let mut ew = Writer::with_capacity(entry_len);
+        ew.u64(item.item_id)
+            .u64(item.hwnd)
+            .u32(item.pid)
+            .u8(item.elevation)
+            .u8(item.flags)
+            .str16(title)
+            .str16(exe);
+        total += ew.0.len();
+        encoded_items.push(ew.0);
+    }
+    let mut w = Writer::with_capacity(total);
+    w.u32(reply.request_id)
+        .u8(if reply.ok { 0 } else { 1 })
+        .u16(encoded_items.len() as u16);
+    for b in encoded_items {
+        w.bytes(&b);
+    }
+    w.str16(msg);
+    w.0
+}
+
+pub fn decode_app_list(body: &[u8]) -> Option<AppListReply> {
+    let mut r = Reader::new(body);
+    let request_id = r.u32()?;
+    let ok = r.u8()? == 0;
+    let count = r.u16()? as usize;
+    if count > APP_LIST_MAX_ITEMS {
+        return None;
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(AppEntry {
+            item_id: r.u64()?,
+            hwnd: r.u64()?,
+            pid: r.u32()?,
+            elevation: r.u8()?,
+            flags: r.u8()?,
+            title: r.str16()?,
+            exe: r.str16()?,
+        });
+    }
+    let message = r.str16()?;
+    Some(AppListReply { request_id, ok, items, message })
+}
+
+pub fn encode_app_handoff(req: &AppHandoffReq) -> Vec<u8> {
+    let mut w = Writer::with_capacity(24);
+    w.u32(req.operation_id).u8(req.action);
+    if req.action == APP_ACTION_ATTACH {
+        let (sw, sh, sc) = req.screen.unwrap_or((0, 0, 0));
+        w.u64(req.item_id).u8(req.privacy_mode).u16(sw).u16(sh).u16(sc);
+    }
+    w.0
+}
+
+pub fn decode_app_handoff(body: &[u8]) -> Option<AppHandoffReq> {
+    let mut r = Reader::new(body);
+    let operation_id = r.u32()?;
+    let action = r.u8()?;
+    match action {
+        APP_ACTION_DETACH => Some(AppHandoffReq {
+            operation_id,
+            action,
+            item_id: 0,
+            privacy_mode: PRIVACY_MODE_OFF,
+            screen: None,
+        }),
+        APP_ACTION_ATTACH => {
+            let item_id = r.u64()?;
+            let privacy_mode = r.u8()?;
+            let sw = r.u16()?;
+            let sh = r.u16()?;
+            let sc = r.u16()?;
+            let screen = (sw > 0 && sh > 0).then_some((sw, sh, sc));
+            Some(AppHandoffReq { operation_id, action, item_id, privacy_mode, screen })
+        }
+        _ => None,
+    }
+}
+
+pub fn encode_app_state(st: &AppHandoffState) -> Vec<u8> {
+    let title = clamp_utf8(&st.title, APP_TEXT_MAX_BYTES);
+    let msg = clamp_utf8(&st.message, APP_TEXT_MAX_BYTES);
+    let mut w = Writer::with_capacity(11 + title.len() + msg.len());
+    w.u32(st.operation_id)
+        .u8(st.phase)
+        .u8(st.reason)
+        .u8(st.effective_privacy)
+        .str16(title)
+        .str16(msg);
+    w.0
+}
+
+pub fn decode_app_state(body: &[u8]) -> Option<AppHandoffState> {
+    let mut r = Reader::new(body);
+    Some(AppHandoffState {
+        operation_id: r.u32()?,
+        phase: r.u8()?,
+        reason: r.u8()?,
+        effective_privacy: r.u8()?,
+        title: r.str16()?,
+        message: r.str16()?,
+    })
+}
+
+#[cfg(test)]
+mod app_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn app_list_round_trip_and_bounds() {
+        let reply = AppListReply {
+            request_id: 42,
+            ok: true,
+            items: vec![AppEntry {
+                item_id: 7,
+                hwnd: 0x1234,
+                pid: 9001,
+                elevation: APP_ELEV_ELEVATED,
+                flags: APP_F_RESIZABLE,
+                title: "MATLAB R2026a".into(),
+                exe: "MATLAB.exe".into(),
+            }],
+            message: String::new(),
+        };
+        let raw = encode_app_list(&reply);
+        assert!(raw.len() <= APP_LIST_MAX_PAYLOAD);
+        assert_eq!(decode_app_list(&raw), Some(reply));
+
+        // Oversized list is safely capped without exceeding APP_LIST_MAX_PAYLOAD.
+        let huge = AppListReply {
+            request_id: 9,
+            ok: true,
+            items: (0..300)
+                .map(|i| AppEntry {
+                    item_id: i,
+                    hwnd: i,
+                    pid: i as u32,
+                    elevation: APP_ELEV_NORMAL,
+                    flags: APP_F_RESIZABLE,
+                    title: "A".repeat(2000),
+                    exe: "B".repeat(2000),
+                })
+                .collect(),
+            message: "ok".into(),
+        };
+        let raw_huge = encode_app_list(&huge);
+        assert!(raw_huge.len() <= APP_LIST_MAX_PAYLOAD);
+        let decoded = decode_app_list(&raw_huge).unwrap();
+        assert!(decoded.items.len() <= APP_LIST_MAX_ITEMS);
+        assert!(decoded.items[0].title.len() <= APP_TEXT_MAX_BYTES);
+    }
+
+    #[test]
+    fn app_handoff_and_state_round_trip() {
+        let attach = AppHandoffReq {
+            operation_id: 11,
+            action: APP_ACTION_ATTACH,
+            item_id: 99,
+            privacy_mode: PRIVACY_MODE_DISPLAYS_OFF,
+            screen: Some((1920, 1080, 125)),
+        };
+        assert_eq!(decode_app_handoff(&encode_app_handoff(&attach)), Some(attach));
+
+        let detach = AppHandoffReq {
+            operation_id: 12,
+            action: APP_ACTION_DETACH,
+            item_id: 0,
+            privacy_mode: PRIVACY_MODE_OFF,
+            screen: None,
+        };
+        assert_eq!(decode_app_handoff(&encode_app_handoff(&detach)), Some(detach));
+
+        let state = AppHandoffState {
+            operation_id: 11,
+            phase: APP_PHASE_ATTACHED,
+            reason: APP_REASON_NONE,
+            effective_privacy: PRIVACY_DISPLAYS_OFF,
+            title: "Visual Studio Code".into(),
+            message: String::new(),
+        };
+        assert_eq!(decode_app_state(&encode_app_state(&state)), Some(state));
+    }
 }

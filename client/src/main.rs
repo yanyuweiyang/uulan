@@ -10,6 +10,8 @@
 #[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
+mod easytier;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod host_backend;
@@ -57,6 +59,9 @@ usage: uulan                      open the main window
   --dump FILE         with --headless: write the elementary stream to FILE
   --seconds N         with --headless: exit after N seconds
   --discover          list uulan hosts on the LAN and exit
+  --doctor            run read-only P2P/NAT/Fake-IP/relay diagnostics and exit
+  --probe-relays      probe configured and default relays, ranked by latency
+  --easytier-status   show optional EasyTier plugin detection and adapter status
 
        uulan --host --password PW [--port N]
                       share this computer's screen without the main window
@@ -218,6 +223,9 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             size_override,
             bitrate_override: bitrate,
             screen,
+            parent_token: None,
+            popout: false,
+            p2p_hints: Vec::new(),
         },
         headless,
         dump,
@@ -249,8 +257,53 @@ fn main() {
         return host::print_clipboard_text(&args[1..]);
     }
     #[cfg(windows)]
+    if args.first().is_some_and(|a| a == host::desktop_icons::SNAPSHOT_ARG) {
+        if let Err(e) = host::desktop_icons::cli_snapshot(&args[1..]) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == host::desktop_icons::RESTORE_ARG) {
+        if let Err(e) = host::desktop_icons::cli_restore(&args[1..]) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
     if !args.is_empty() {
         win::attach_console();
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--doctor") {
+        let host = Config::load().host;
+        match run_doctor_report(host.p2p_relay_urls) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("doctor failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--probe-relays") {
+        let host = Config::load().host;
+        match probe_relays_report(host.p2p_relay_urls, host.p2p_relay_fallback) {
+            Ok((_, text)) => println!("{text}"),
+            Err(e) => {
+                eprintln!("probe-relays failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "--easytier-status") {
+        println!("{}", easytier::cli_status());
+        return;
     }
     #[cfg(windows)]
     if args.first().is_some_and(|a| a == "--host-benchmark") {
@@ -378,6 +431,10 @@ fn platform() -> uulan_ui::Platform {
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = Some(Arc::new(host_backend::WinHost::default()));
     #[cfg(not(windows))]
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = None;
+    #[cfg(windows)]
+    let et: Option<Arc<dyn uulan_ui::EasyTierBackend>> = Some(Arc::new(easytier::WinEasyTier::default()));
+    #[cfg(not(windows))]
+    let et: Option<Arc<dyn uulan_ui::EasyTierBackend>> = None;
     uulan_ui::Platform {
         device_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
         os: proto::OS_WINDOWS,
@@ -385,6 +442,43 @@ fn platform() -> uulan_ui::Platform {
         run_session: Arc::new(run_session),
         host,
         diagnostics: Arc::new(diagnostics),
+        run_doctor: Some(Arc::new(run_doctor_report)),
+        probe_relays: Some(Arc::new(probe_relays_report)),
+        easytier: et,
+    }
+}
+
+fn run_doctor_report(relays: Vec<String>) -> Result<String, String> {
+    let fallback = Config::load().host.p2p_relay_fallback;
+    let mut report = uulan_p2p::run_doctor_with_fallback(&relays, fallback).map_err(|e| format!("{e:#}"))?;
+    #[cfg(windows)]
+    {
+        report.firewall_note = windows_firewall_note();
+    }
+    let mut text = report.format_human();
+    #[cfg(windows)]
+    {
+        text.push_str(&format!("\nEasyTier 插件：{}", easytier::doctor_note()));
+    }
+    Ok(text)
+}
+
+fn probe_relays_report(relays: Vec<String>, include_defaults: bool) -> Result<(Vec<String>, String), String> {
+    let summary = uulan_p2p::probe_relays(&relays, include_defaults).map_err(|e| format!("{e:#}"))?;
+    Ok((summary.fastest_custom_urls(), summary.format_human()))
+}
+
+#[cfg(windows)]
+fn windows_firewall_note() -> Option<String> {
+    let out = std::process::Command::new("netsh")
+        .args(["advfirewall", "firewall", "show", "rule", "name=uulan"])
+        .output()
+        .ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() && txt.contains("uulan") {
+        Some("已存在入站放行规则 (uulan)".into())
+    } else {
+        Some("未检测到入站放行规则 (uulan)，若被控端收不到连接请检查 Windows 防火墙".into())
     }
 }
 
@@ -467,8 +561,13 @@ fn fail(msg: &str) -> ! {
 
 fn viewer_tunnel(req: &SessionRequest) -> Result<Option<uulan_p2p::P2pViewerTunnel>> {
     let Some(id) = req.addr.strip_prefix("p2p:") else { return Ok(None) };
-    let relays = Config::load().host.p2p_relay_urls;
-    Ok(Some(uulan_p2p::P2pViewerTunnel::connect(id, &relays)?))
+    let host = Config::load().host;
+    Ok(Some(uulan_p2p::P2pViewerTunnel::connect_with_options(
+        id,
+        &host.p2p_relay_urls,
+        host.p2p_relay_fallback,
+        &req.p2p_hints,
+    )?))
 }
 
 fn dial_addr(req: &SessionRequest, tunnel: Option<&uulan_p2p::P2pViewerTunnel>) -> (String, u16) {

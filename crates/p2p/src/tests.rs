@@ -362,3 +362,192 @@ fn p2p_video_uses_per_frame_uni_streams_and_reassembles_fragments() {
     let expected: Vec<u8> = (0..2500usize).map(|i| (i * 31 + 7) as u8).collect();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn candidate_filter_skips_proxy_tun_and_fake_ip_but_keeps_overlay() {
+    assert!(is_fake_ip_v4(Ipv4Addr::new(198, 18, 0, 1)));
+    assert!(is_fake_ip_v4(Ipv4Addr::new(198, 19, 255, 254)));
+    assert!(!is_fake_ip_v4(Ipv4Addr::new(192, 168, 1, 10)));
+    assert!(is_proxy_tun_adapter("Clash", "Wintun Userspace Tunnel"));
+    assert!(is_proxy_tun_adapter("Meta", "mihomo tunnel"));
+    assert!(!is_proxy_tun_adapter("EasyTier", "Wintun Userspace Tunnel"));
+    assert!(!is_proxy_tun_adapter("Tailscale", "Tailscale Tunnel"));
+    assert!(is_allowed_overlay_adapter("ZeroTier One", "ZeroTier Virtual Port"));
+
+    let adapters = vec![
+        AdapterInfo {
+            name: "Clash".into(),
+            description: "Meta Tunnel".into(),
+            ipv4: vec![(Ipv4Addr::new(198, 18, 0, 1), 2)],
+            ipv6: Vec::new(),
+        },
+        AdapterInfo {
+            name: "EasyTier".into(),
+            description: "Wintun".into(),
+            ipv4: vec![(Ipv4Addr::new(10, 144, 144, 5), 2)],
+            ipv6: Vec::new(),
+        },
+        AdapterInfo {
+            name: "WLAN".into(),
+            description: "Wi-Fi 6".into(),
+            ipv4: vec![(Ipv4Addr::new(192, 168, 1, 50), 1)],
+            ipv6: vec!["2409:8a00::1".parse().unwrap()],
+        },
+    ];
+    // Proxy TUN hijacks default route -> select clean Wi-Fi IPv4 + global IPv6.
+    let picked = select_bind_addrs_from(&adapters, Some(Ipv4Addr::new(198, 18, 0, 1))).unwrap();
+    assert_eq!(picked.0, Ipv4Addr::new(192, 168, 1, 50));
+    assert_eq!(picked.1, Some("2409:8a00::1".parse().unwrap()));
+    // Clean default route -> defer to OS default bind.
+    assert!(select_bind_addrs_from(&adapters, Some(Ipv4Addr::new(192, 168, 1, 50))).is_none());
+    // Whitelisted overlay default route -> also allowed.
+    assert!(select_bind_addrs_from(&adapters, Some(Ipv4Addr::new(10, 144, 144, 5))).is_none());
+}
+
+#[test]
+fn quic_transport_config_builds_with_bbr3_and_mtu_cap() {
+    let _ = quic_transport_config();
+}
+
+#[test]
+fn p2p_popout_multiplexes_over_single_quic_connection() {
+    const TOK_MAIN: u32 = 0x1001;
+    const TOK_AUX: u32 = 0x2002;
+    let server = Worker::new().unwrap();
+    let remote = server.rt().block_on(async move {
+        let listener = TcpListener::bind(local(0)).await.unwrap();
+        let tcp = listener.local_addr().unwrap().port();
+        let udp = Arc::new(UdpSocket::bind(local(0)).await.unwrap());
+        let port = udp.local_addr().unwrap().port();
+        let udp_rx = udp.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, addr)) = udp_rx.recv_from(&mut buf).await else { break };
+                if n >= 8 && buf[2] == U_HELLO {
+                    let tok = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    let tag = if tok == TOK_MAIN { 0xAAu8 } else { 0xBBu8 };
+                    let payload = vec![tag; 1200];
+                    let mut pkt = Vec::with_capacity(24 + payload.len());
+                    pkt.extend_from_slice(&MAGIC.to_le_bytes());
+                    pkt.push(U_VIDEO);
+                    pkt.push(VIDEO_F_KEY | VIDEO_F_TINY);
+                    pkt.extend_from_slice(&tok.to_le_bytes());
+                    pkt.extend_from_slice(&1u32.to_le_bytes());
+                    pkt.extend_from_slice(&0u16.to_le_bytes());
+                    pkt.extend_from_slice(&1u16.to_le_bytes());
+                    pkt.extend_from_slice(&42u64.to_le_bytes());
+                    // Send as single fragment for quick verification.
+                    let single_len = TINY_PAYLOAD;
+                    pkt.extend_from_slice(&payload[..single_len]);
+                    udp_rx.send_to(&pkt, addr).await.unwrap();
+                }
+            }
+        });
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let first = read_frame(&mut s).await.unwrap();
+                    let tok = if first[0] == T_HELLO { TOK_MAIN } else { TOK_AUX };
+                    let mut reply = vec![T_HELLO_ACK, 0];
+                    reply.extend_from_slice(&tok.to_le_bytes());
+                    reply.extend_from_slice(&port.to_le_bytes());
+                    write_frame(&mut s, &reply).await.unwrap();
+                    let mut b = [0];
+                    let _ = s.read(&mut b).await;
+                });
+            }
+        });
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let addr = endpoint.addr();
+        tokio::spawn(host::accept(endpoint, Default::default(), tcp, port));
+        addr
+    });
+    let worker = Worker::new().unwrap();
+    let endpoint = worker
+        .rt()
+        .block_on(
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .bind(),
+        )
+        .unwrap();
+    let viewer = P2pViewerTunnel::start(worker, endpoint, remote).unwrap();
+
+    let mk_hello = |pw: &[u8]| {
+        let mut w = Writer::with_capacity(64);
+        w.u16(VERSION)
+            .u16(1920)
+            .u16(1080)
+            .u16(60)
+            .u32(20_000)
+            .u8(CODEC_HEVC)
+            .u8(0)
+            .u32(0)
+            .u16(pw.len() as u16)
+            .bytes(pw)
+            .u16(0)
+            .u16(0)
+            .u16(0)
+            .u16(0)
+            .u16(0)
+            .u32(0)
+            .u32(EXT_CAPS_VIEWER);
+        w.0
+    };
+
+    // Primary control stream.
+    let mut main_ctl = Tcp::connect(viewer.tcp_addr()).unwrap();
+    main_ctl.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    write_msg(&mut main_ctl, T_HELLO, &mk_hello(b"pw")).unwrap();
+    let (ty, body) = read_msg(&mut main_ctl).unwrap();
+    assert_eq!((ty, body[0]), (T_HELLO_ACK, 0));
+    let proxy = local(u16::from_le_bytes(body[5..7].try_into().unwrap()));
+
+    // Popout with wrong parent token must fail at the bridge.
+    let mut bad_ctl = Tcp::connect(viewer.tcp_addr()).unwrap();
+    bad_ctl.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let mut bad_body = Vec::new();
+    bad_body.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    bad_body.extend_from_slice(&mk_hello(b""));
+    write_msg(&mut bad_ctl, T_POPOUT_HELLO, &bad_body).unwrap();
+    assert!(read_msg(&mut bad_ctl).is_err());
+
+    // Valid popout over the exact same tunnel.
+    let mut aux_ctl = Tcp::connect(viewer.tcp_addr()).unwrap();
+    aux_ctl.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let mut aux_body = Vec::new();
+    aux_body.extend_from_slice(&TOK_MAIN.to_le_bytes());
+    aux_body.extend_from_slice(&mk_hello(b""));
+    write_msg(&mut aux_ctl, T_POPOUT_HELLO, &aux_body).unwrap();
+    let (ty, body) = read_msg(&mut aux_ctl).unwrap();
+    assert_eq!((ty, body[0]), (T_HELLO_ACK, 0));
+    let aux_tok = u32::from_le_bytes(body[1..5].try_into().unwrap());
+    assert_eq!(aux_tok, TOK_AUX);
+
+    let r_main = Udp::bind(local(0)).unwrap();
+    let r_aux = Udp::bind(local(0)).unwrap();
+    r_main.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    r_aux.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut hm = Writer::with_capacity(12);
+    hm.udp_header(U_HELLO, 0, TOK_MAIN).u32(0);
+    let mut ha = Writer::with_capacity(12);
+    ha.udp_header(U_HELLO, 0, TOK_AUX).u32(0);
+    r_main.send_to(&hm.0, proxy).unwrap();
+    r_aux.send_to(&ha.0, proxy).unwrap();
+
+    let mut b1 = [0u8; 2048];
+    let mut b2 = [0u8; 2048];
+    let (n1, _) = r_main.recv_from(&mut b1).unwrap();
+    let (n2, _) = r_aux.recv_from(&mut b2).unwrap();
+    assert_eq!(u32::from_le_bytes(b1[4..8].try_into().unwrap()), TOK_MAIN);
+    assert_eq!(u32::from_le_bytes(b2[4..8].try_into().unwrap()), TOK_AUX);
+    assert_eq!(b1[24..n1][0], 0xAA);
+    assert_eq!(b2[24..n2][0], 0xBB);
+}

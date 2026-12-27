@@ -41,6 +41,11 @@ u8  type
 | 0x27 SmallPackets | C→H | u8 1=从下一帧起视频改用小包（每片 1176 字节，UDP 载荷不超过 1200 字节，能过 MTU 1280 的线路，帧头 flags bit1 标明），0=恢复 1376 字节，2=Tiny（每片 1024 字节，协商 WAN 模式时的初始值）。已经发出的帧保持原来的分片，补发照旧。旧被控端忽略 |
 | 0x28 PowerAction | 双向 | C→H：`u8 action`（0=锁定, 1=睡眠, 2=休眠, 3=重启, 4=关机，需 `CAP_POWER_CTL`）；H→C：`u8 status`（0=成功, 1=失败）+ UTF-8 消息 |
 | 0x29 InputFrozen | H→C | `u8 frozen`（1=被控端悬浮栏/热键暂停远程输入，0=恢复，仅当协商 `CAP_HOST_HUD` 时发送） |
+| 0x2A PopoutHello | C→H | 多屏独立副窗附属控制连接首包（需 `CAP_POPOUT`）：`u32 parent_token` + 标准 `0x01 Hello` 载荷。被控端校验 `parent_token` 命中当前活跃主会话且来源对端一致后，不踢掉主会话，分配独立 `token` 并回标准 `0x02 HelloAck`；副窗不开启音频、剪贴板、文件、隐私屏与 HUD，主会话断开/被顶替/熄屏时自动级联关闭 |
+| 0x2B AppListReq | C→H | 单应用接力窗口列表请求（需 `CAP_APP_HANDOFF`，仅主会话）：`u32 request_id` |
+| 0x2C AppList | H→C | 单应用接力窗口列表回复：`u32 request_id, u8 status(0=ok, 1=err), u16 count`，每项 `u64 item_id, u64 hwnd, u32 pid, u8 elevation(0=Normal, 1=Elevated, 2=Unknown), u8 flags(bit0=resizable), str16 title, str16 exe`，末尾 `str16 msg`（总载荷上限 256 KiB，最多 128 项） |
+| 0x2D AppHandoff | C→H | 单应用接力控制（需 `CAP_APP_HANDOFF`，仅主会话）：`u32 operation_id, u8 action(0=detach 归还, 1=attach 接力)`；`action=1` 时附带 `u64 item_id, u8 privacy_mode(1=隐私屏, 2=自动熄屏并回退隐私屏), u16 screen_w, u16 screen_h, u16 screen_scale` |
+| 0x2E AppState | H→C | 单应用接力状态回报：`u32 operation_id, u8 phase(0=detached, 1=preparing, 2=attached, 3=restoring, 4=app_exited, 5=failed), u8 reason, u8 effective_privacy(PRIVACY_*), str16 title, str16 msg` |
 
 Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠标指针画进画面、不再发 CursorShape，控制端隐藏自己的指针；没授予的旧版被控端照常发 CursorShape，控制端照常画），bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控，bit4 (`0x10`, `F_FILE_CLIP`) 复制粘贴文件（要同时开了 bit2，且被控端能接文件连接），bit5 (`0x20`, `F_FILE_BROWSE`) 浏览被控端的文件并下载（被控端能接文件连接时给），bit6 (`0x40`, `F_FILE_CLIP_BIDIR`) 双向按需虚拟文件剪贴板（要同时开了 bit2 和 bit4，控制端不再拦截粘贴键，双方对称通告与按需拉取），bit7 (`0x80`, `F_CHROMA_444`) 可选 4:4:4 清晰文字模式（需要双方硬件编解码支持；被控端不支持时不在 granted_flags 授予，自动回退 4:2:0）。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
 
@@ -136,6 +141,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | 0x18 Audio | H→C | u32 seq, u64 capture_us, u32 sample_rate, u8 channels, u16 frames, flags=0 时后接 s16le 交错 PCM；同时协商 `CAP_WAN_MODE` 与 `CAP_OPUS_AUDIO` 后，flags bit0（`AUDIO_F_OPUS`）表示后接一个 Opus 包；目前固定 48 kHz 立体声，每包 240 帧（5 ms） |
 | 0x19 Telemetry | C→H | 协商 `F_TELEMETRY` 时每 500ms 发送：schema 2 基本部分为 112 字节小端（schema 1 为 104 字节，被控端两种都接受）：见下表 |
 | 0x1A VideoFec | H→C | 自适应 XOR FEC 奇偶校验包（仅协商 `CAP_FEC` 且检测到丢包/排队时发送；flags 与对应 `0x10 Video` 一致，包含 `VIDEO_F_KEY`/`VIDEO_F_SMALL`/`VIDEO_F_REGION`/`VIDEO_F_TINY`）：u32 frame_id, u16 count, u16 group_start, u8 group_size, u8 reserved, u16 xor_len, u64 capture_us, payload |
+| 0x1B VideoFecRs | H→C | 自适应 Reed-Solomon SIMD FEC 冗余分片（协商 `CAP_FEC_RS` 且非 `CAP_P2P_FRAME_STREAMS` 模式下检测到丢包时发送；flags 与对应 `0x10 Video` 一致）：u32 frame_id, u16 data_shards, u16 parity_shards, u16 parity_idx, u16 last_len, u64 capture_us, payload（长度为偶数 `unit` 字节；最后一片数据不足 `unit` 时以 0 填充参与 RS 编解码） |
 
 ### UDP `0x19` Telemetry 载荷（schema 2：112 字节小端，可选 4 字节尾部）
 
@@ -197,7 +203,7 @@ Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠
 | type | 方向 | 头之后的内容 |
 |---|---|---|
 | 0x30 DiscoverRequest | C→H | u16 version（token 填 0） |
-| 0x31 DiscoverReply | H→C（单播回发送方） | u16 version, u16 tcp_port, str8 name, 显示器列表 |
+| 0x31 DiscoverReply | H→C（单播回发送方） | u16 version, u16 tcp_port, str8 name, 显示器列表[, u8 n_links, (ipv4, u8 kind)*, u8 os[, u8 mac_present(0\|1)[, 6B mac][, u8 p2p_present(1), str8 endpoint_id, u16 iroh_udp_port]]] |
 
 客户端也会对已知 IP 单播发 DiscoverRequest，在连接前拿到显示器原生尺寸（用于选编码和估算码率）。
 

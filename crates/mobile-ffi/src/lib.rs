@@ -391,6 +391,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
             (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
         },
         regions: false,
+        parent_token: None,
     };
     if !uulan_core::target::Target::is_lan(&host) { return Err("移动端尚不支持 P2P 连接".into()); }
     let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
@@ -575,7 +576,11 @@ where
                             let msg = if frozen { "对方已暂停远程输入" } else { "对方已恢复远程输入" };
                             on_event(EV_NOTICE, 0, 0, 0, 0, 0, msg.as_bytes());
                         }
-                        Event::SecureDesktop(false) | Event::InputBlocked(None) | Event::StreamTargets { .. } => {}
+                        Event::SecureDesktop(false)
+                        | Event::InputBlocked(None)
+                        | Event::StreamTargets { .. }
+                        | Event::AppList(_)
+                        | Event::AppState(_) => {}
                     },
                     CombinedEvent::FileTransfer(json) => on_event(EV_TRANSFER, 0, 0, 0, 0, 0, json.as_bytes()),
                     CombinedEvent::FileNotice(text) => on_event(EV_NOTICE, 0, 0, 0, 0, 0, text.as_bytes()),

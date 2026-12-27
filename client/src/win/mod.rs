@@ -4,6 +4,7 @@
 //! The window and the D3D11 swap chain live for the whole session; a connection
 //! (and its decoder) is replaced in place when a stream setting changes.
 
+mod app_picker;
 mod audio;
 mod browse;
 pub(crate) mod clipboard;
@@ -794,7 +795,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     end.displays = client.info.displays.clone();
     end.host_os = Some(client.info.host_os);
     end.display_id = client.info.display_id;
-    match session(req, ctl.clone(), client, tunnel) {
+    match session(req, ctl.clone(), client, tunnel.map(Arc::new)) {
         Ok(out) => {
             end.settings = out.settings;
             end.display_id = out.display_id;
@@ -836,7 +837,139 @@ fn decoder_error(e: anyhow::Error, hevc: bool) -> anyhow::Error {
     ))
 }
 
-fn session(req: SessionRequest, ctl: SessionCtl, client: Client, tunnel: Option<uulan_p2p::P2pViewerTunnel>) -> Result<window::Outcome> {
+/// Opens an auxiliary popout window sharing the primary session's authentication and P2P tunnel.
+pub(crate) fn run_popout_session(
+    mut req: SessionRequest,
+    tunnel: Option<Arc<uulan_p2p::P2pViewerTunnel>>,
+    ctl: SessionCtl,
+    on_ready: impl FnOnce(isize) + Send + 'static,
+) -> SessionEnd {
+    let _notify = NotifyOnDrop(&ctl);
+    let mut end = SessionEnd {
+        settings: req.settings.clone(),
+        display_id: req.display_id,
+        host_name: None,
+        displays: Vec::new(),
+        host_os: None,
+        error: None,
+    };
+    req.resolve_native();
+    if req.screen.is_none() {
+        req.screen = window::session_screen(&req);
+    }
+    let can_444 = req.regions() || decoder::hevc_444_available();
+    let mut params = if req.settings.chroma_444 && !can_444 {
+        let mut r = req.clone();
+        r.settings.chroma_444 = false;
+        r.params(false)
+    } else {
+        req.params(false)
+    };
+    if !params.hevc {
+        params.chroma_444 = false;
+        params.regions = false;
+    }
+    let (dial_host, dial_port) = crate::dial_addr(&req, tunnel.as_deref());
+    params.wan = tunnel.is_some();
+    if ctl.stop.load(Relaxed) {
+        return end;
+    }
+    log_crumb(&format!("popout_connect_start {}:{} display={}", req.addr, req.port, req.display_id));
+    let client = match connect(&dial_host, dial_port, &params) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            log_crumb(&format!("popout_connect_err display={} {msg}", req.display_id));
+            end.error = Some(msg);
+            return end;
+        }
+    };
+    if ctl.stop.load(Relaxed) {
+        drop(client);
+        return end;
+    }
+    log_crumb(&format!(
+        "popout_connect_ok display={} {}x{}@{} hevc={}",
+        client.info.display_id, client.info.width, client.info.height, client.info.fps, client.info.hevc
+    ));
+    end.host_name = Some(client.info.host_name.clone());
+    end.displays = client.info.displays.clone();
+    end.host_os = Some(client.info.host_os);
+    end.display_id = client.info.display_id;
+    let res = (|| -> Result<window::Outcome> {
+        let shared = Arc::new(Shared {
+            client_size: AtomicU64::new(0),
+            resized: AtomicBool::new(false),
+            stream_size: AtomicU64::new(0),
+            quit: AtomicBool::new(false),
+            vsync: AtomicBool::new(req.settings.vsync),
+            sharpen: AtomicBool::new(req.settings.sharpen),
+            viewport: Mutex::new(renderer::Viewport::default()),
+            viewport_dirty: AtomicBool::new(false),
+            fatal: Mutex::new(None),
+            events: Mutex::new(VecDeque::new()),
+            decoder_name: Mutex::new(String::new()),
+            tearing: AtomicBool::new(false),
+            audio: Mutex::new(None),
+            connected: Mutex::new(None),
+            files_link: Mutex::new(None),
+            file_events: Mutex::new(VecDeque::new()),
+        });
+        let (stream_tx, stream_rx) = channel::<Stream>();
+        let ui = window::create(
+            window::Config { tunnel, req, ctl: ctl.clone(), shared: shared.clone(), streams: stream_tx },
+            client,
+        )?;
+        let renderer = renderer::Renderer::new(
+            ui.video_hwnd(),
+            shared.size(),
+            shared.vsync.load(Relaxed),
+            shared.sharpen.load(Relaxed),
+        )
+        .context("这台电脑没法用 Direct3D 11 显示独立副窗画面")?;
+        shared.tearing.store(renderer.tearing(), Relaxed);
+        ctl.connected.store(true, Relaxed);
+        ctl.notify();
+        ui.show_and_hook()?;
+        let hwnd = ui.hwnd_raw();
+        on_ready(hwnd);
+        if ctl.stop.load(Relaxed) {
+            post(hwnd, windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, 0);
+        }
+        let render = {
+            let shared = shared.clone();
+            std::thread::Builder::new().name("render-popout".into()).spawn(move || {
+                if let Err(e) = render_thread(renderer, &shared, stream_rx, hwnd, false) {
+                    log_crumb(&format!("popout_render_fatal {e:#}"));
+                    let msg = in_words(&e, "显示独立副窗画面时");
+                    if !shared.quit.load(Relaxed) {
+                        *shared.fatal.lock().unwrap() = Some(msg);
+                        post(hwnd, WM_APP_FATAL, 0);
+                    }
+                }
+            })?
+        };
+        let out = ui.message_loop();
+        shared.quit.store(true, Relaxed);
+        let _ = render.join();
+        Ok(out)
+    })();
+    match res {
+        Ok(out) => {
+            end.settings = out.settings;
+            end.display_id = out.display_id;
+            end.error = out.error;
+        }
+        Err(e) => {
+            let msg = in_words(&e, "打开独立副窗时");
+            log_crumb(&format!("popout_err {e:#}"));
+            end.error = Some(msg);
+        }
+    }
+    end
+}
+
+fn session(req: SessionRequest, ctl: SessionCtl, client: Client, tunnel: Option<Arc<uulan_p2p::P2pViewerTunnel>>) -> Result<window::Outcome> {
     unsafe {
         SESSION_TID.store(GetCurrentThreadId(), Relaxed);
     }
@@ -890,7 +1023,7 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client, tunnel: Option<
     let render = {
         let shared = shared.clone();
         std::thread::Builder::new().name("render".into()).spawn(move || {
-            if let Err(e) = render_thread(renderer, &shared, stream_rx, hwnd) {
+            if let Err(e) = render_thread(renderer, &shared, stream_rx, hwnd, true) {
                 log_crumb(&format!("render_fatal {e:#}"));
                 let msg = in_words(&e, "显示画面时");
                 if !shared.quit.load(Relaxed) {
@@ -1001,9 +1134,17 @@ fn open_decoder(
     Ok((Some(d), Some((canvas, r)), None, name))
 }
 
-fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receiver<Stream>, hwnd: isize) -> Result<()> {
-    unsafe {
-        RENDER_TID.store(GetCurrentThreadId(), Relaxed);
+fn render_thread(
+    renderer: renderer::Renderer,
+    shared: &Shared,
+    streams: Receiver<Stream>,
+    hwnd: isize,
+    is_primary: bool,
+) -> Result<()> {
+    if is_primary {
+        unsafe {
+            RENDER_TID.store(GetCurrentThreadId(), Relaxed);
+        }
     }
     // Declare COM/MF guards first so `last`, `cur`, and `renderer` drop BEFORE MFShutdown/CoUninitialize
     // on both normal exit and early `?` error returns.
@@ -1024,7 +1165,9 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
     let mut first_present_logged = false;
 
     while !shared.quit.load(Relaxed) {
-        HB_RENDER.store(now_us(), Relaxed);
+        if is_primary {
+            HB_RENDER.store(now_us(), Relaxed);
+        }
         // A newer connection replaces the current stream (and its decoder).
         while let Ok(s) = streams.try_recv() {
             drop(cur.take());

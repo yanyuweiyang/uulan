@@ -47,6 +47,8 @@ pub struct Params {
     pub screen: Option<(u16, u16, u16)>,
     /// Ask for HEVC region updates (`regions`; a viewer that composes them: Windows).
     pub regions: bool,
+    /// When `Some`, opens an auxiliary popout control session tied to the primary session's token.
+    pub parent_token: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +153,10 @@ pub enum Event {
     PowerResult { ok: bool, message: String },
     /// Host paused or resumed remote input via its floating HUD / local hotkey (T_INPUT_FROZEN).
     InputFrozen(bool),
+    /// Candidate top-level application windows on the host (T_APP_LIST).
+    AppList(AppListReply),
+    /// Single-app handoff state update from the host (T_APP_STATE).
+    AppState(AppHandoffState),
     Disconnected(String),
 }
 
@@ -700,6 +706,46 @@ impl InputSender {
         self.tcp_send(T_POWER_ACTION, &[action]);
     }
 
+    /// Ask the host to enumerate visible top-level application windows for handoff.
+    pub fn send_app_list_req(&self, request_id: u32) {
+        let mut w = Writer::with_capacity(4);
+        w.u32(request_id);
+        self.tcp_send(T_APP_LIST_REQ, &w.0);
+    }
+
+    /// Request single-app handoff attach for `item_id` with `privacy_mode` (`PRIVACY_MODE_*`).
+    pub fn send_app_attach(
+        &self,
+        operation_id: u32,
+        item_id: u64,
+        privacy_mode: u8,
+        screen: Option<crate::session::Screen>,
+    ) {
+        if privacy_mode != PRIVACY_MODE_OFF {
+            self.sync_privacy_image();
+        }
+        let payload = encode_app_handoff(&AppHandoffReq {
+            operation_id,
+            action: APP_ACTION_ATTACH,
+            item_id,
+            privacy_mode,
+            screen,
+        });
+        self.tcp_send(T_APP_HANDOFF, &payload);
+    }
+
+    /// Request returning the handed-off app back to its original display and ending handoff.
+    pub fn send_app_detach(&self, operation_id: u32) {
+        let payload = encode_app_handoff(&AppHandoffReq {
+            operation_id,
+            action: APP_ACTION_DETACH,
+            item_id: 0,
+            privacy_mode: PRIVACY_MODE_OFF,
+            screen: None,
+        });
+        self.tcp_send(T_APP_HANDOFF, &payload);
+    }
+
     /// Announce copied files on the viewer's clipboard to the host (T_CLIPBOARD format 1).
     /// Only effective when `SessionInfo::file_clip_bidir` is true.
     pub fn clipboard_files(&self, clip: &crate::files::ClipFiles) {
@@ -1013,7 +1059,10 @@ fn hello(p: &Params) -> Vec<u8> {
     };
     // Fixed positional trailers so older v1.0.0 hosts read viewport/screen/stream normally and
     // ignore the trailing ext_flags u32.
-    let ext = EXT_CAPS_VIEWER | if p.wan { CAP_OPUS_AUDIO | CAP_WAN_MODE } else { 0 };
+    let mut ext = EXT_CAPS_VIEWER | if p.wan { CAP_OPUS_AUDIO | CAP_WAN_MODE } else { 0 };
+    if p.parent_token.is_some() {
+        ext &= !CAP_APP_HANDOFF;
+    }
     w.u16(vw).u16(vh).u16(sw).u16(sh).u16(scale).u32(stream_flags).u32(ext);
     w.0
 }
@@ -1030,7 +1079,18 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     tcp.set_nodelay(true)?;
     enable_tcp_keepalive(&tcp);
 
-    write_msg(&mut tcp, T_HELLO, &hello(p))?;
+    if let Some(parent_token) = p.parent_token {
+        let mut aux = p.clone();
+        aux.audio = false;
+        aux.clipboard = false;
+        aux.password.clear();
+        let mut payload = Vec::with_capacity(4 + 64);
+        payload.extend_from_slice(&parent_token.to_le_bytes());
+        payload.extend_from_slice(&hello(&aux));
+        write_msg(&mut tcp, T_POPOUT_HELLO, &payload)?;
+    } else {
+        write_msg(&mut tcp, T_HELLO, &hello(p))?;
+    }
 
     let (body, early_events) = read_hello_ack(&mut tcp)?;
     let mut r = Reader::new(&body);
@@ -1323,6 +1383,8 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             Some(Event::PowerResult { ok, message })
         }
         T_INPUT_FROZEN => Some(Event::InputFrozen(r.u8()? != 0)),
+        T_APP_LIST => decode_app_list(body).map(Event::AppList),
+        T_APP_STATE => decode_app_state(body).map(Event::AppState),
         _ => None,
     }
 }
@@ -1365,6 +1427,9 @@ struct Asm {
     /// NACKs sent per fragment: the retry interval doubles each time, at most NACK_TRIES.
     nack_tries: Vec<u8>,
     fec_groups: Vec<FecGroup>,
+    rs_parity: Vec<(u16, Vec<u8>)>,
+    rs_parity_total: u16,
+    rs_last_len: u16,
 }
 
 impl Asm {
@@ -1392,6 +1457,9 @@ impl Asm {
             nacked_at: Vec::new(),
             nack_tries: Vec::new(),
             fec_groups: Vec::new(),
+            rs_parity: Vec::new(),
+            rs_parity_total: 0,
+            rs_last_len: 0,
         }
     }
     fn init(&mut self, count: u16, unit: usize, stats: &Stats) {
@@ -1502,6 +1570,81 @@ impl Asm {
             if !progressed || self.complete() || self.fec_groups.is_empty() {
                 break;
             }
+        }
+    }
+
+    fn try_recover_rs(&mut self, stats: &Stats) {
+        if self.count == 0 || self.complete() || self.rs_parity_total == 0 || self.rs_parity.is_empty() {
+            return;
+        }
+        let count = self.count as usize;
+        let missing = count.saturating_sub(self.got as usize);
+        if missing == 0 || self.rs_parity.len() < missing {
+            return;
+        }
+        let shard_size = self.unit;
+        if shard_size == 0 || shard_size % 2 != 0 {
+            return;
+        }
+        let recovery_count = self.rs_parity_total as usize;
+        if !reed_solomon_simd::ReedSolomonDecoder::supports(count, recovery_count) {
+            return;
+        }
+        let Ok(mut dec) = reed_solomon_simd::ReedSolomonDecoder::new(count, recovery_count, shard_size) else {
+            return;
+        };
+        let mut pad = Vec::new();
+        for idx in 0..count {
+            if !self.have[idx] {
+                continue;
+            }
+            let off = idx * shard_size;
+            let shard = if idx == count - 1 && self.last_len < shard_size {
+                pad.clear();
+                pad.extend_from_slice(&self.data[off..off + self.last_len]);
+                pad.resize(shard_size, 0);
+                &pad[..]
+            } else {
+                &self.data[off..off + shard_size]
+            };
+            if dec.add_original_shard(idx, shard).is_err() {
+                return;
+            }
+        }
+        for (pidx, payload) in &self.rs_parity {
+            if payload.len() != shard_size {
+                continue;
+            }
+            if dec.add_recovery_shard(*pidx as usize, payload).is_err() {
+                return;
+            }
+        }
+        let Ok(result) = dec.decode() else {
+            return;
+        };
+        let mut recovered = 0u64;
+        for (idx, shard) in result.restored_original_iter() {
+            if idx >= count || self.have[idx] {
+                continue;
+            }
+            let off = idx * shard_size;
+            if idx == count - 1 {
+                let rlen = self.rs_last_len as usize;
+                if rlen == 0 || rlen > shard_size {
+                    continue;
+                }
+                self.data[off..off + rlen].copy_from_slice(&shard[..rlen]);
+                self.last_len = rlen;
+            } else {
+                self.data[off..off + shard_size].copy_from_slice(&shard[..shard_size]);
+            }
+            self.have[idx] = true;
+            self.got += 1;
+            self.hi = self.hi.max(idx as u16 + 1);
+            recovered += 1;
+        }
+        if recovered > 0 {
+            stats.fec_recovered.fetch_add(recovered, Relaxed);
         }
     }
 }
@@ -1893,6 +2036,18 @@ impl UdpRx {
                 let payload = r.rest();
                 self.on_video_fec(fid, count, group_start, group_size, xor_len, flags, cap, payload);
             }
+            U_VIDEO_FEC_RS => {
+                if self.simulated_loss() || p.len() + 28 > self.mtu {
+                    return;
+                }
+                let (Some(fid), Some(data_shards), Some(parity_shards), Some(parity_idx), Some(last_len), Some(cap)) =
+                    (r.u32(), r.u16(), r.u16(), r.u16(), r.u16(), r.u64())
+                else {
+                    return;
+                };
+                let payload = r.rest();
+                self.on_video_fec_rs(fid, data_shards, parity_shards, parity_idx, last_len, flags, cap, payload);
+            }
             U_PONG => {
                 let (Some(c1), Some(h2)) = (r.u64(), r.u64()) else { return };
                 let h3 = r.u64();
@@ -2043,6 +2198,9 @@ impl UdpRx {
         if !a.complete() && !a.fec_groups.is_empty() {
             a.try_recover_fec(&self.stats);
         }
+        if !a.complete() && !a.rs_parity.is_empty() {
+            a.try_recover_rs(&self.stats);
+        }
         let complete = a.complete();
         if let Some(d) = repair {
             self.note_repair(d);
@@ -2115,6 +2273,74 @@ impl UdpRx {
                 payload: payload.to_vec(),
             });
             a.try_recover_fec(&self.stats);
+        }
+        if a.complete() {
+            self.try_deliver(now);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_video_fec_rs(
+        &mut self,
+        fid: u32,
+        data_shards: u16,
+        parity_shards: u16,
+        parity_idx: u16,
+        last_len: u16,
+        flags: u8,
+        cap: u64,
+        payload: &[u8],
+    ) {
+        let key = flags & VIDEO_F_KEY != 0;
+        let ltr = flags & VIDEO_F_LTR != 0;
+        let region = flags & VIDEO_F_REGION != 0;
+        if region && !self.regions {
+            return;
+        }
+        let unit = video_payload_size(flags);
+        if data_shards < 2
+            || data_shards > 512
+            || parity_shards == 0
+            || parity_shards > 64
+            || parity_idx >= parity_shards
+            || last_len == 0
+            || last_len as usize > unit
+            || payload.len() != unit
+        {
+            return;
+        }
+        self.small_seen |= unit == TINY_PAYLOAD;
+        if let Some(n) = self.next {
+            if fid < n {
+                return;
+            }
+        }
+        let now = now_us();
+        if self.first_video_us == 0 {
+            self.first_video_us = now;
+        }
+        if self.first_activity_us == 0 {
+            self.first_activity_us = now;
+        }
+        self.max_seen = self.max_seen.max(fid);
+        let alive = self.alive_now(now);
+        let a = self.frames.entry(fid).or_insert_with(|| Asm::placeholder(now, alive));
+        if a.count == 0 {
+            a.init(data_shards, unit, &self.stats);
+        }
+        if a.count != data_shards || a.unit != unit || a.complete() || (a.got > 0 && (a.key != key || a.ltr != ltr || a.region != region)) {
+            return;
+        }
+        a.key = key;
+        a.ltr = ltr;
+        a.region = region;
+        a.cap = cap;
+        a.last_rx_alive = alive;
+        a.rs_parity_total = parity_shards;
+        a.rs_last_len = last_len;
+        if a.rs_parity.len() < 64 && !a.rs_parity.iter().any(|(i, _)| *i == parity_idx) {
+            a.rs_parity.push((parity_idx, payload.to_vec()));
+            a.try_recover_rs(&self.stats);
         }
         if a.complete() {
             self.try_deliver(now);
@@ -2751,6 +2977,7 @@ mod tests {
             viewport: None,
             screen: None,
             regions: false,
+            parent_token: None,
         }
     }
 
@@ -3059,6 +3286,65 @@ mod tests {
         let got = frames.try_recv().expect("region frame should recover");
         assert!(got.region);
         assert_eq!(got.data, orig);
+    }
+
+    #[test]
+    fn rs_fec_recovers_consecutive_burst_including_last_fragment() {
+        let (mut rx, _host, frames) = receiver();
+        rx.next = Some(1);
+        let unit = MAX_PAYLOAD;
+        let data_shards = 12usize;
+        let parity_shards = 3usize;
+        let last_len = 317usize;
+        let total = (data_shards - 1) * unit + last_len;
+        let orig: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(73) ^ (i >> 3)) as u8).collect();
+        let mut enc = reed_solomon_simd::ReedSolomonEncoder::new(data_shards, parity_shards, unit).unwrap();
+        let mut pad = Vec::new();
+        for idx in 0..data_shards {
+            let s = idx * unit;
+            let e = (s + unit).min(orig.len());
+            if e - s < unit {
+                pad.clear();
+                pad.extend_from_slice(&orig[s..e]);
+                pad.resize(unit, 0);
+                enc.add_original_shard(&pad).unwrap();
+            } else {
+                enc.add_original_shard(&orig[s..e]).unwrap();
+            }
+        }
+        let encoded = enc.encode().unwrap();
+        // Drop 3 consecutive fragments including the last fragment (9, 10, 11).
+        for idx in 0..9 {
+            let s = idx * unit;
+            let e = (s + unit).min(orig.len());
+            let mut w = Writer::with_capacity(24 + (e - s));
+            w.udp_header(U_VIDEO, VIDEO_F_KEY, TOKEN)
+                .u32(1)
+                .u16(idx as u16)
+                .u16(data_shards as u16)
+                .u64(5000)
+                .bytes(&orig[s..e]);
+            rx.handle(&w.0);
+        }
+        assert!(frames.try_recv().is_err());
+        for pidx in 0..parity_shards {
+            let shard = encoded.recovery(pidx).unwrap();
+            let mut w = Writer::with_capacity(28 + unit);
+            w.udp_header(U_VIDEO_FEC_RS, VIDEO_F_KEY, TOKEN)
+                .u32(1)
+                .u16(data_shards as u16)
+                .u16(parity_shards as u16)
+                .u16(pidx as u16)
+                .u16(last_len as u16)
+                .u64(5000)
+                .bytes(shard);
+            rx.handle(&w.0);
+        }
+        let got = frames.try_recv().expect("RS FEC should recover 3 consecutive lost fragments");
+        assert_eq!(got.data, orig);
+        assert!(got.key);
+        assert_eq!(rx.stats.fec_recovered.load(Relaxed), 3);
+        assert_eq!(rx.stats.nacks.load(Relaxed), 0);
     }
 
     #[test]

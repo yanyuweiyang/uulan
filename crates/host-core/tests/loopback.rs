@@ -201,10 +201,12 @@ impl Privacy for FakePrivacy {
         self.0.lock().unwrap().privacy.push("uncover");
     }
     fn set_image(&mut self, _: Option<Vec<u8>>) {}
-    fn displays_off(&mut self, _: Option<(u16, u16, u16)>) -> anyhow::Result<()> {
+    fn displays_off(&mut self, _: Option<(u16, u16, u16)>, _: bool) -> anyhow::Result<uulan_host_core::ActiveDisplay> {
         anyhow::bail!("not here")
     }
-    fn displays_on(&mut self) {}
+    fn displays_on(&mut self, _: bool) -> uulan_host_core::DisplayRestore {
+        uulan_host_core::DisplayRestore::Restored(uulan_host_core::ActiveDisplay::default())
+    }
 }
 
 fn params(password: &str) -> Params {
@@ -226,6 +228,7 @@ fn params(password: &str) -> Params {
         viewport: None,
         screen: None,
         regions: false,
+        parent_token: None,
     }
 }
 
@@ -385,4 +388,45 @@ fn wan_session_starts_at_wan_rates_and_reassembles_video() {
     assert!(client.audio.pop(&mut pcm, 0) > 0);
     assert!(pcm.iter().any(|sample| sample.unsigned_abs() > 500));
     server.disconnect();
+}
+
+#[test]
+fn popout_aux_session_runs_concurrently_and_closes_with_primary() {
+    let host = Arc::new(FakeHost { caps: CAP_POPOUT, ..Default::default() });
+    let opts = Options { port: 0, password: "pw".into(), discovery: false, ..Default::default() };
+    let server = Server::start(host, opts).unwrap();
+
+    // Primary session.
+    let primary = net::connect("127.0.0.1", server.port(), &params("pw")).unwrap();
+    primary.signal_video_ready();
+    let f_primary_1 = primary.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(f_primary_1.id >= 1);
+
+    // Popout with wrong parent token must be refused.
+    let bad = Params { parent_token: Some(primary.info.token.wrapping_add(1)), ..params("") };
+    assert!(net::connect("127.0.0.1", server.port(), &bad).is_err());
+
+    // Valid popout runs concurrently without replacing primary.
+    let aux_p = Params { parent_token: Some(primary.info.token), display_id: 2, ..params("") };
+    let popout = net::connect("127.0.0.1", server.port(), &aux_p).unwrap();
+    assert_ne!(popout.info.token, primary.info.token);
+    popout.signal_video_ready();
+
+    let f_primary_2 = primary.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    let f_popout = popout.frames.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(f_primary_2.id > f_primary_1.id);
+    assert!(f_popout.id >= 1);
+
+    // Closing primary cascades shutdown to popout.
+    drop(primary);
+    let closed = (|| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if let Ok(Event::Bye(_) | Event::Disconnected(_)) = popout.events.recv_timeout(Duration::from_millis(100)) {
+                return true;
+            }
+        }
+        false
+    })();
+    assert!(closed, "popout session should close when primary ends");
 }

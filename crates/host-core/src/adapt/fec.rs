@@ -21,6 +21,12 @@ impl FecController {
         self.group_size
     }
 
+    /// Number of Reed-Solomon parity shards for a frame with `data_shards` data fragments.
+    /// Returns `0` on clean links or outside the supported shard-count window.
+    pub fn parity_shards(&self, data_shards: usize) -> usize {
+        rs_parity_shards(self.group_size, data_shards)
+    }
+
     pub fn reset(&mut self) {
         self.group_size = 0;
         self.clean_reports = 0;
@@ -59,6 +65,19 @@ impl FecController {
         }
         self.group_size
     }
+}
+
+/// Shared mapping from the adaptive redundancy tier (`group_size`: 0, 6, 4) to RS parity shards.
+pub fn rs_parity_shards(group_size: u8, data_shards: usize) -> usize {
+    if data_shards < 2 || data_shards > 512 {
+        return 0;
+    }
+    let m = match group_size {
+        0 => return 0,
+        6 => data_shards.div_ceil(6),
+        _ => data_shards.div_ceil(4).max(2),
+    };
+    m.min(64).min(data_shards)
 }
 
 #[cfg(test)]

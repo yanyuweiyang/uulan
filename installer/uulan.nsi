@@ -147,14 +147,21 @@ Section "uulan（必需）" SecMain
   SetOverwrite on
   File "/oname=uulan.ico" "${ICON}"
 !ifdef VDD
-  SetOutPath "$INSTDIR\vdd"
+  ; Clean up legacy MttVDD files left by earlier uulan releases.
+  Delete /REBOOTOK "$INSTDIR\vdd\MttVDD.inf"
+  Delete /REBOOTOK "$INSTDIR\vdd\MttVDD.dll"
+  Delete /REBOOTOK "$INSTDIR\vdd\MttVDD.cat"
+  Delete /REBOOTOK "$INSTDIR\vdd\vdd_settings.xml"
+
+  SetOutPath "$INSTDIR\vdd\v1_10"
   SetOverwrite try
   StrCpy $1 0
   copy_vdd:
     ClearErrors
-    File "${VDD}\MttVDD.inf"
-    File "${VDD}\MttVDD.dll"
-    File "${VDD}\MttVDD.cat"
+    File "${VDD}\SudoVDA.inf"
+    File "${VDD}\SudoVDA.dll"
+    File "${VDD}\sudovda.cat"
+    File "${VDD}\sudovda.cer"
     ${If} ${Errors}
       IntOp $1 $1 + 1
       ${If} $1 < 10
@@ -163,6 +170,28 @@ Section "uulan（必需）" SecMain
         Goto copy_vdd
       ${EndIf}
       DetailPrint "虚拟显示器驱动文件仍被占用，保留现有驱动继续安装"
+    ${EndIf}
+  SetOverwrite on
+  SetOutPath "$INSTDIR"
+!endif
+!ifdef VDD14
+  SetOutPath "$INSTDIR\vdd\v1_4"
+  SetOverwrite try
+  StrCpy $1 0
+  copy_vdd14:
+    ClearErrors
+    File "${VDD14}\SudoVDA.inf"
+    File "${VDD14}\SudoVDA.dll"
+    File "${VDD14}\sudovda.cat"
+    File "${VDD14}\sudovda.cer"
+    ${If} ${Errors}
+      IntOp $1 $1 + 1
+      ${If} $1 < 10
+        DetailPrint "Win10 虚拟显示器驱动文件还被占用，1 秒后重试…"
+        Sleep 1000
+        Goto copy_vdd14
+      ${EndIf}
+      DetailPrint "Win10 虚拟显示器驱动文件仍被占用，保留现有驱动继续安装"
     ${EndIf}
   SetOverwrite on
   SetOutPath "$INSTDIR"

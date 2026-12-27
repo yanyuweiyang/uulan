@@ -75,6 +75,12 @@ pub struct MainView {
     p2p_settings_open: bool,
     relay_urls: Entity<InputState>,
     id_server: Entity<InputState>,
+    et_open: bool,
+    et_binary: Entity<InputState>,
+    et_network: Entity<InputState>,
+    et_secret: Entity<InputState>,
+    et_peers: Entity<InputState>,
+    et_ipv4: Entity<InputState>,
     editing_host_pw: bool,
     host_pw_error: Option<&'static str>,
     /// Inline MAC address editor on an offline SavedHost row.
@@ -138,8 +144,35 @@ impl MainView {
 
         let relays = s.cfg.host.p2p_relay_urls.join(", ");
         let server = s.cfg.host.p2p_id_server.clone();
+        let et_cfg = s.cfg.easytier.clone();
         let relay_urls = cx.new(|cx| InputState::new(window, cx).placeholder("多个中继 URL 用逗号分隔").default_value(relays));
         let id_server = cx.new(|cx| InputState::new(window, cx).placeholder("短 ID 服务 URL（预留）").default_value(server));
+        let et_binary = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空自动查找插件目录 / PATH")
+                .default_value(et_cfg.binary_path)
+        });
+        let et_network = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如：uulan-mesh")
+                .default_value(et_cfg.network_name)
+        });
+        let et_secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("共享密钥（DPAPI 加密保存）")
+                .masked(true)
+                .default_value(et_cfg.network_secret)
+        });
+        let et_peers = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("tcp://public.easytier.top:11010")
+                .default_value(et_cfg.peers.join(", "))
+        });
+        let et_ipv4 = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空自动 DHCP，或填 10.126.126.2/24")
+                .default_value(et_cfg.ipv4)
+        });
         let addr = cx.new(|cx| InputState::new(window, cx).placeholder("IP、设备 ID 或 P2P 邀请链接"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
@@ -257,6 +290,12 @@ impl MainView {
             p2p_settings_open: false,
             relay_urls,
             id_server,
+            et_open: false,
+            et_binary,
+            et_network,
+            et_secret,
+            et_peers,
+            et_ipv4,
             host_pw,
             editing_host_pw: false,
             editing_mac: None,
@@ -1624,22 +1663,8 @@ impl MainView {
         v_flex()
             .gap_5()
             .child(page_header("设置", "保存在本机，下次启动沿用", None, &theme))
-            .child(v_flex().gap_2().child(
-                Button::new("p2p-settings").label(if self.p2p_settings_open { "收起 P2P 设置" } else { "展开 P2P 设置" })
-                    .on_click(cx.listener(|this, _, _, cx| { this.p2p_settings_open = !this.p2p_settings_open; cx.notify(); }))
-            ).when(self.p2p_settings_open, |d| d
-                .child(form_row("中继 URL", Input::new(&self.relay_urls), &theme))
-                .child(form_row("短 ID 服务", Input::new(&self.id_server), &theme))
-                .child(Button::new("save-p2p").label("保存 P2P 设置").on_click(cx.listener(|this, _, _, cx| {
-                    let relays = this.relay_urls.read(cx).value().split(|c: char| c == ',' || c.is_whitespace())
-                        .filter(|s| !s.is_empty()).map(str::to_owned).collect();
-                    let server = this.id_server.read(cx).value().trim().to_owned();
-                    this.state.update(cx, |s, cx| s.update_p2p(|cfg| {
-                        cfg.p2p_relay_urls = relays;
-                        cfg.p2p_id_server = server;
-                    }, false, cx));
-                })))
-            ))
+            .child(self.p2p_settings_panel(cx))
+            .child(self.easytier_settings_panel(cx))
             .child(
                 v_flex().gap_2().child(section("外观", &theme)).child(group(&theme).child(setting_row(
                     "主题",
@@ -1949,10 +1974,445 @@ impl MainView {
                                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dir.clone()))),
                                 ),
                         )
+                        .child(self.doctor_row(cx))
                         .child(self.log_export_row(cx)),
                 ),
             )
             .into_any_element()
+    }
+
+    fn p2p_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (fallback, probe_state, probe_supported) = {
+            let s = self.state.read(cx);
+            (
+                s.cfg.host.p2p_relay_fallback,
+                s.relay_probe.clone(),
+                s.platform.probe_relays.is_some(),
+            )
+        };
+        let probing = matches!(probe_state, RelayProbeState::Running);
+        let probe_result = match probe_state {
+            RelayProbeState::Done { ranked_custom, report } => Some((false, report, ranked_custom)),
+            RelayProbeState::Failed(e) => Some((true, format!("测速失败：{e}"), Vec::new())),
+            RelayProbeState::Idle | RelayProbeState::Running => None,
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                Button::new("p2p-settings")
+                    .label(if self.p2p_settings_open { "收起 P2P 设置" } else { "展开 P2P 设置" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.p2p_settings_open = !this.p2p_settings_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.p2p_settings_open, |d| {
+                d.child(
+                    group(&theme)
+                        .child(setting_row(
+                            "允许回退到默认 N0 中继",
+                            Some("启用后，自定义中继不可用时自动尝试官方 N0 默认中继".into()),
+                            Switch::new("p2p-relay-fallback")
+                                .checked(fallback)
+                                .small()
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    let on = *on;
+                                    this.state.update(cx, |s, cx| {
+                                        s.update_p2p(|cfg| cfg.p2p_relay_fallback = on, false, cx);
+                                    });
+                                })),
+                            true,
+                            &theme,
+                        ))
+                        .child(
+                            v_flex()
+                                .px_4()
+                                .py_3()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .child(form_row("中继 URL", Input::new(&self.relay_urls), &theme))
+                                .child(form_row("短 ID 服务", Input::new(&self.id_server), &theme))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("save-p2p")
+                                                .label("保存 P2P 设置")
+                                                .small()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let relays = this
+                                                        .relay_urls
+                                                        .read(cx)
+                                                        .value()
+                                                        .split(|c: char| c == ',' || c.is_whitespace())
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(str::to_owned)
+                                                        .collect();
+                                                    let server = this.id_server.read(cx).value().trim().to_owned();
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.update_p2p(
+                                                            |cfg| {
+                                                                cfg.p2p_relay_urls = relays;
+                                                                cfg.p2p_id_server = server;
+                                                            },
+                                                            false,
+                                                            cx,
+                                                        )
+                                                    });
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("probe-relays")
+                                                .label(if probing { "测速中…" } else { "测速并排序" })
+                                                .small()
+                                                .loading(probing)
+                                                .disabled(probing || !probe_supported)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let relays = this
+                                                        .relay_urls
+                                                        .read(cx)
+                                                        .value()
+                                                        .split(|c: char| c == ',' || c.is_whitespace())
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(str::to_owned)
+                                                        .collect();
+                                                    this.state.update(cx, |s, cx| {
+                                                        let inc = s.cfg.host.p2p_relay_fallback;
+                                                        s.start_relay_probe(relays, inc);
+                                                        cx.notify();
+                                                    });
+                                                })),
+                                        ),
+                                )
+                                .when_some(probe_result, |box_el, (err, report, ranked_custom)| {
+                                    let can_apply = !err && !ranked_custom.is_empty();
+                                    let joined = ranked_custom.join(", ");
+                                    box_el.child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .px_3()
+                                                    .py_2()
+                                                    .rounded(px(6.))
+                                                    .bg(theme.secondary)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .text_xs()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(if err { theme.danger } else { theme.foreground })
+                                                    .child(report),
+                                            )
+                                            .when(can_apply, |b| {
+                                                b.child(
+                                                    Button::new("apply-relay-order")
+                                                        .label("应用优选顺序")
+                                                        .small()
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            let list = ranked_custom.clone();
+                                                            let text = joined.clone();
+                                                            this.relay_urls.update(cx, |i, cx| i.set_value(text, window, cx));
+                                                            this.state.update(cx, |s, cx| {
+                                                                s.update_p2p(
+                                                                    |cfg| cfg.p2p_relay_urls = list,
+                                                                    false,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                        })),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        ),
+                )
+            })
+    }
+
+    fn collect_easytier_cfg(&self, cx: &App) -> uulan_core::config::EasyTierConfig {
+        let cur = &self.state.read(cx).cfg.easytier;
+        let peers = self
+            .et_peers
+            .read(cx)
+            .value()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        uulan_core::config::EasyTierConfig {
+            enabled: cur.enabled,
+            binary_path: self.et_binary.read(cx).value().trim().to_owned(),
+            network_name: self.et_network.read(cx).value().trim().to_owned(),
+            network_secret: self.et_secret.read(cx).value().to_string(),
+            peers,
+            ipv4: self.et_ipv4.read(cx).value().trim().to_owned(),
+            no_tun: cur.no_tun,
+            port_forwards: cur.port_forwards.clone(),
+        }
+    }
+
+    fn easytier_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (cfg, status, busy, err_msg, supported) = {
+            let s = self.state.read(cx);
+            (
+                s.cfg.easytier.clone(),
+                s.easytier_status.clone(),
+                s.easytier_busy,
+                s.easytier_error.clone(),
+                s.platform.easytier.is_some(),
+            )
+        };
+        let state_label = match status.state {
+            crate::EasyTierState::NotInstalled => "未检测到 easytier-core.exe",
+            crate::EasyTierState::Stopped => "已停止",
+            crate::EasyTierState::Starting => "启动中…",
+            crate::EasyTierState::Running => "运行中",
+            crate::EasyTierState::Error => "启动异常",
+        };
+        let plugin_hint = uulan_core::config::easytier_plugin_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| r"%APPDATA%\uulan\plugins\easytier".into());
+        let install_note = match &status.binary_path {
+            Some(p) => format!("已检测到：{p}"),
+            None => format!("未内置二进制文件，可自行将 easytier-core.exe（及可选 easytier-cli.exe）放入 {plugin_hint} 或加入 PATH"),
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                Button::new("et-settings")
+                    .label(if self.et_open {
+                        "收起 严苛 NAT 破局（EasyTier 可选插件）"
+                    } else {
+                        "展开 严苛 NAT 破局（EasyTier 可选插件）"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.et_open = !this.et_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.et_open, |d| {
+                d.child(
+                    group(&theme)
+                        .child(setting_row(
+                            "启用 EasyTier 组网插件",
+                            Some(format!("状态：{state_label}。{install_note}").into()),
+                            Switch::new("et-enabled")
+                                .checked(cfg.enabled)
+                                .small()
+                                .disabled(busy || !supported)
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    let on = *on;
+                                    let mut next = this.collect_easytier_cfg(cx);
+                                    next.enabled = on;
+                                    this.state.update(cx, |s, cx| {
+                                        if !on || !next.network_name.is_empty() {
+                                            s.apply_easytier(next);
+                                        } else {
+                                            s.cfg.easytier = next;
+                                            s.cfg.save();
+                                            s.easytier_error = Some("请先填写网络名称，再点击「保存并应用」".into());
+                                        }
+                                        cx.notify();
+                                    });
+                                })),
+                            true,
+                            &theme,
+                        ))
+                        .child(setting_row(
+                            "无 TUN 模式（无需管理员权限）",
+                            Some("不创建虚拟网卡，仅作为转发或配合端口转发规则使用".into()),
+                            Switch::new("et-no-tun")
+                                .checked(cfg.no_tun)
+                                .small()
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    let on = *on;
+                                    this.state.update(cx, |s, cx| {
+                                        s.cfg.easytier.no_tun = on;
+                                        s.cfg.save();
+                                        cx.notify();
+                                    });
+                                })),
+                            false,
+                            &theme,
+                        ))
+                        .child(
+                            v_flex()
+                                .px_4()
+                                .py_3()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(theme.border)
+                                .child(form_row("程序路径", Input::new(&self.et_binary), &theme))
+                                .child(form_row("网络名称", Input::new(&self.et_network), &theme))
+                                .child(form_row("网络密钥", Input::new(&self.et_secret), &theme))
+                                .child(form_row("初始节点", Input::new(&self.et_peers), &theme))
+                                .child(form_row("静态 IPv4", Input::new(&self.et_ipv4), &theme))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("et-apply")
+                                                .label(if busy { "处理中…" } else { "保存并应用" })
+                                                .small()
+                                                .loading(busy)
+                                                .disabled(busy || !supported)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let next = this.collect_easytier_cfg(cx);
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.apply_easytier(next);
+                                                        cx.notify();
+                                                    });
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("et-refresh")
+                                                .label("刷新状态")
+                                                .small()
+                                                .disabled(busy || !supported)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.refresh_easytier();
+                                                        cx.notify();
+                                                    });
+                                                })),
+                                        ),
+                                )
+                                .when_some(status.local_ipv4.clone(), |el, ip| {
+                                    let ip_copy = ip.clone();
+                                    el.child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(div().text_sm().child(format!("本机虚拟 IPv4：{ip}")))
+                                            .child(
+                                                Button::new("et-copy-ip")
+                                                    .label("复制")
+                                                    .small()
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(ClipboardItem::new_string(ip_copy.clone()));
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .when_some(err_msg, |el, e| {
+                                    el.child(div().text_xs().text_color(theme.danger).child(e))
+                                })
+                                .when_some(status.last_log.clone(), |el, line| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("日志：{line}")),
+                                    )
+                                })
+                                .when(!status.peers.is_empty(), |el| {
+                                    let mut list = v_flex().gap_1().child(
+                                        div().text_xs().text_color(theme.muted_foreground).child("组网对端："),
+                                    );
+                                    for (idx, p) in status.peers.iter().enumerate() {
+                                        let rtt = p.latency_ms.map_or("-".into(), |m| format!("{m} ms"));
+                                        let label = format!("{}  ·  {}  ·  RTT {rtt}", p.hostname, p.ipv4);
+                                        let target_ip = p.ipv4.clone();
+                                        let has_ip = !target_ip.is_empty();
+                                        list = list.child(
+                                            h_flex()
+                                                .gap_2()
+                                                .justify_between()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family(theme.mono_font_family.clone())
+                                                        .child(label),
+                                                )
+                                                .when(has_ip, |row| {
+                                                    row.child(
+                                                        Button::new(("et-connect", idx))
+                                                            .label("连此 IP")
+                                                            .small()
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                let ip = target_ip.clone();
+                                                                this.addr.update(cx, |i, cx| i.set_value(ip, window, cx));
+                                                                this.state.update(cx, |s, cx| {
+                                                                    s.page = Page::Devices;
+                                                                    cx.notify();
+                                                                });
+                                                            })),
+                                                    )
+                                                }),
+                                        );
+                                    }
+                                    el.child(list)
+                                }),
+                        ),
+                )
+            })
+    }
+
+    /// 关于 → 配置和日志: read-only network diagnostics (UDP/NAT/Fake-IP/relay latencies).
+    fn doctor_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let state = self.state.read(cx).doctor.clone();
+        let running = matches!(state, crate::state::DoctorState::Running);
+        let supported = self.state.read(cx).platform.run_doctor.is_some();
+        let hint = "检测 IPv4/IPv6 UDP 打洞能力、NAT 类型、代理 Fake-IP 与中继延迟（约 3~7 秒）。结果也会附在「导出日志」中。";
+        let result = match state {
+            crate::state::DoctorState::Done(t) => Some((false, t)),
+            crate::state::DoctorState::Failed(e) => Some((true, format!("诊断失败：{e}"))),
+            crate::state::DoctorState::Idle | crate::state::DoctorState::Running => None,
+        };
+        v_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_6()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_0p5()
+                            .child(div().child("网络诊断"))
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(hint)),
+                    )
+                    .child(
+                        Button::new("net-doctor")
+                            .icon(IconName::Globe)
+                            .label(if running { "诊断中…" } else { "开始诊断" })
+                            .small()
+                            .loading(running)
+                            .disabled(running || !supported)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.start_doctor();
+                                    cx.notify();
+                                })
+                            })),
+                    ),
+            )
+            .when_some(result, |d, (err, text)| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .bg(theme.secondary)
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(if err { theme.danger } else { theme.foreground })
+                        .child(text),
+                )
+            })
     }
 
     /// 关于 → 配置和日志: everything for a bug report in one zip, shown in Explorer / Finder.

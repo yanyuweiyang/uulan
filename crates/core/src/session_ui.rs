@@ -67,8 +67,14 @@ pub enum Cmd {
     ZoomReset,
     /// Side-by-side overview of all physical displays on the host.
     AllDisplays,
+    /// Open host display `k` in an independent popout window.
+    PopoutDisplay(usize),
     /// Remote host power action (`POWER_*`).
     Power(u8),
+    /// Open the single-app handoff picker dialog (Windows viewer, host CAP_APP_HANDOFF).
+    AppHandoff,
+    /// Return the currently handed-off app back to its original host display.
+    AppDetach,
 }
 
 const ID_DISPLAY: u32 = 1000;
@@ -78,6 +84,7 @@ const ID_QUALITY: u32 = 1300;
 const ID_CODEC: u32 = 1400;
 const ID_SUPER_SCREEN: u32 = 1540;
 const ID_POWER: u32 = 1560;
+const ID_POPOUT: u32 = 1580;
 const ID_COMBO: u32 = 1600;
 
 impl Cmd {
@@ -114,10 +121,13 @@ impl Cmd {
             Cmd::ZoomOut => 1523,
             Cmd::ZoomReset => 1524,
             Cmd::Power(a) => ID_POWER + a as u32,
+            Cmd::PopoutDisplay(k) => ID_POPOUT + k as u32,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
             Cmd::Refresh => 1702,
+            Cmd::AppHandoff => 1703,
+            Cmd::AppDetach => 1704,
         }
     }
 
@@ -154,10 +164,13 @@ impl Cmd {
             1523 => Cmd::ZoomOut,
             1524 => Cmd::ZoomReset,
             _ if at(ID_POWER, 5).is_some() => Cmd::Power(at(ID_POWER, 5)? as u8),
+            _ if at(ID_POPOUT, 16).is_some() => Cmd::PopoutDisplay(at(ID_POPOUT, 16)?),
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
             1702 => Cmd::Refresh,
+            1703 => Cmd::AppHandoff,
+            1704 => Cmd::AppDetach,
             _ => return None,
         })
     }
@@ -352,6 +365,10 @@ pub struct State<'a> {
     pub privacy: crate::session::Privacy,
     /// Files are being sent or received (取消所有传输 can be used).
     pub transfers: bool,
+    /// True inside an independent secondary popout window.
+    pub popout: bool,
+    /// True while a single-app handoff transaction is active (preparing, attached, or restoring).
+    pub handoff_active: bool,
 }
 
 impl State<'_> {
@@ -390,6 +407,7 @@ pub enum Icon {
     Minimize,
     Disconnect,
     Power,
+    AppHandoff,
 }
 
 impl Icon {
@@ -415,6 +433,7 @@ impl Icon {
             Icon::Minimize => "minimize",
             Icon::Disconnect => "disconnect",
             Icon::Power => "power",
+            Icon::AppHandoff => "app_handoff",
         }
     }
 }
@@ -497,9 +516,10 @@ pub enum MenuKind {
 fn stream_items(st: &State, out: &mut Vec<Entry>) {
     let s = st.settings;
     if let Some(i) = st.stream {
-        if i.displays.len() > 1 {
+        if i.displays.len() > 1 && !st.handoff_active {
             let mut items = Vec::new();
-            if st.viewer == Viewer::Windows
+            if !st.popout
+                && st.viewer == Viewer::Windows
                 && (i.caps & proto::CAP_ALL_DISPLAYS != 0 || i.display_id == proto::ALL_DISPLAYS)
             {
                 items.push(Entry::cmd(
@@ -512,6 +532,19 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
             for (k, d) in i.displays.iter().enumerate() {
                 let label = format!("{}  {}×{}{}", d.name, d.width, d.height, if d.main { "（主）" } else { "" });
                 items.push(Entry::cmd(label, Cmd::Display(k), d.id == i.display_id));
+            }
+            if !st.popout && st.viewer == Viewer::Windows && i.caps & proto::CAP_POPOUT != 0 {
+                let pop_items: Vec<Entry> = i
+                    .displays
+                    .iter()
+                    .enumerate()
+                    .map(|(k, d)| {
+                        let label = format!("{}  {}×{}{}", d.name, d.width, d.height, if d.main { "（主）" } else { "" });
+                        Entry::cmd(label, Cmd::PopoutDisplay(k), false)
+                    })
+                    .collect();
+                items.push(Entry::Separator);
+                items.push(Entry::sub("在独立窗口打开", Icon::Display, pop_items));
             }
             out.push(Entry::sub("显示器", Icon::Display, items));
         }
@@ -636,22 +669,57 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
         MenuKind::Keys => {
             combo_items(st, &mut out);
         }
+        MenuKind::Full if st.popout => {
+            stream_items(st, &mut out);
+            out.push(Entry::Separator);
+            out.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(st));
+            if v == Viewer::Windows {
+                out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
+                out.push(Entry::cmd("画面锐化（非整数缩放）", Cmd::Sharpen, s.sharpen));
+                out.push(Entry::sub(
+                    "局部缩放",
+                    Icon::Resolution,
+                    vec![
+                        Entry::cmd("放大画面", Cmd::ZoomIn, false),
+                        Entry::cmd("缩小画面", Cmd::ZoomOut, false),
+                        Entry::cmd("重置缩放 (100%)", Cmd::ZoomReset, false),
+                    ],
+                ));
+            }
+            out.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
+            out.push(Entry::Separator);
+            let (fs, fs_icon) =
+                if st.fullscreen { ("退出全屏", Icon::ExitFullscreen) } else { ("全屏", Icon::Fullscreen) };
+            out.push(Entry::cmd(fs, Cmd::Fullscreen, false).with_hotkey(st).with_icon(fs_icon));
+            out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_icon(Icon::Minimize));
+            out.push(Entry::cmd("关闭副窗", Cmd::Disconnect, false).with_icon(Icon::Disconnect));
+        }
         MenuKind::Full => {
             // Short names, hotkey text only for 全屏 (the rest are in 更多 or in the spec), so the
             // menu stays narrow; the connection details are in 更多.
+            if !st.popout && st.viewer == Viewer::Windows && st.stream.is_some_and(|i| i.caps & proto::CAP_APP_HANDOFF != 0) {
+                if st.handoff_active {
+                    out.push(Entry::cmd("归还应用（返回完整桌面）", Cmd::AppDetach, false).with_icon(Icon::AppHandoff));
+                } else {
+                    out.push(Entry::cmd("接力应用…", Cmd::AppHandoff, false).with_icon(Icon::AppHandoff));
+                }
+                out.push(Entry::Separator);
+            }
             stream_items(st, &mut out);
             out.push(Entry::Separator);
             out.push(Entry::cmd("声音", Cmd::Audio, s.audio).with_icon(Icon::Audio));
             out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard).with_icon(Icon::Clipboard));
             if st.can(proto::CAP_PRIVACY_COVER) {
-                out.push(Entry::cmd("隐私屏", Cmd::Privacy, st.privacy.cover()).with_icon(Icon::Privacy));
+                let e = Entry::cmd("隐私屏", Cmd::Privacy, st.privacy.cover()).with_icon(Icon::Privacy);
+                out.push(if st.handoff_active { e.disabled() } else { e });
             }
             if st.can(proto::CAP_PRIVACY_DISPLAYS_OFF) {
-                out.push(Entry::cmd("熄屏", Cmd::DisplayOff, st.privacy.dark()).with_icon(Icon::DisplayOff));
+                let e = Entry::cmd("熄屏", Cmd::DisplayOff, st.privacy.dark()).with_icon(Icon::DisplayOff);
+                out.push(if st.handoff_active { e.disabled() } else { e });
             }
             // A host that can make a virtual monitor the viewer's size (a Mac's 熄屏 only blacks
             // out the displays it has). Unknown before the stream: not offered.
-            if st.stream.is_some_and(|i| i.caps & proto::CAP_SUPER_SCREEN != 0) {
+            if !st.handoff_active && st.stream.is_some_and(|i| i.caps & proto::CAP_SUPER_SCREEN != 0) {
                 let items = SUPER_SCREENS
                     .iter()
                     .enumerate()
@@ -718,7 +786,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             }
             more.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
             out.push(Entry::sub("更多", Icon::More, more));
-            if v == Viewer::Windows && st.stream.is_some_and(|i| i.caps & proto::CAP_POWER_CTL != 0) {
+            if !st.popout && v == Viewer::Windows && st.stream.is_some_and(|i| i.caps & proto::CAP_POWER_CTL != 0) {
                 let power_items = vec![
                     Entry::cmd("锁定屏幕", Cmd::Power(proto::POWER_LOCK), false),
                     Entry::cmd("睡眠", Cmd::Power(proto::POWER_SLEEP), false),
@@ -735,7 +803,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
                 if st.fullscreen { ("退出全屏", Icon::ExitFullscreen) } else { ("全屏", Icon::Fullscreen) };
             out.push(Entry::cmd(fs, Cmd::Fullscreen, false).with_hotkey(st).with_icon(fs_icon));
             out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_icon(Icon::Minimize));
-            out.push(Entry::cmd("断开连接", Cmd::Disconnect, false).with_icon(Icon::Disconnect));
+            out.push(Entry::cmd(if st.popout { "关闭此窗口" } else { "断开连接" }, Cmd::Disconnect, false).with_icon(Icon::Disconnect));
         }
     }
     out
@@ -745,6 +813,8 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
+    /// Returns the currently handed-off app to its original display.
+    AppDetach,
     /// Opens the 画质 menu.
     Quality,
     /// Opens the 按键 menu.
@@ -762,6 +832,7 @@ impl Tool {
     /// The command a click runs; None for the menu buttons.
     pub fn cmd(self) -> Option<Cmd> {
         match self {
+            Tool::AppDetach => Some(Cmd::AppDetach),
             Tool::Audio => Some(Cmd::Audio),
             Tool::Stats => Some(Cmd::Stats),
             Tool::Fullscreen => Some(Cmd::Fullscreen),
@@ -781,6 +852,7 @@ impl Tool {
 
     pub fn name(self) -> &'static str {
         match self {
+            Tool::AppDetach => "app_detach",
             Tool::Quality => "quality",
             Tool::Keys => "keys",
             Tool::Files => "files",
@@ -805,7 +877,19 @@ pub struct ToolItem {
 pub fn toolbar(st: &State) -> Vec<ToolItem> {
     let s = st.settings;
     let t = |tool, label, active| ToolItem { tool, label, active };
-    vec![
+    if st.popout {
+        return vec![
+            t(Tool::Quality, "画质", false),
+            t(Tool::Stats, "统计", s.show_stats),
+            t(Tool::Fullscreen, if st.fullscreen { "退出全屏" } else { "全屏" }, st.fullscreen),
+            t(Tool::More, "更多", false),
+        ];
+    }
+    let mut items = Vec::with_capacity(8);
+    if st.handoff_active {
+        items.push(t(Tool::AppDetach, "归还应用", true));
+    }
+    items.extend([
         t(Tool::Quality, "画质", false),
         t(Tool::Keys, "按键", false),
         t(Tool::Files, "文件", false),
@@ -813,7 +897,8 @@ pub fn toolbar(st: &State) -> Vec<ToolItem> {
         t(Tool::Stats, "统计", s.show_stats),
         t(Tool::Fullscreen, if st.fullscreen { "退出全屏" } else { "全屏" }, st.fullscreen),
         t(Tool::More, "更多", false),
-    ]
+    ]);
+    items
 }
 
 // ---- display tabs ----
@@ -837,9 +922,13 @@ pub struct DisplayTab {
 const TAB_NAME_MAX: usize = 16;
 
 pub fn display_tabs(st: &State) -> Vec<DisplayTab> {
+    if st.handoff_active {
+        return Vec::new();
+    }
     let Some(i) = st.stream.filter(|i| i.displays.len() > 1) else { return Vec::new() };
     let mut tabs = Vec::new();
-    if st.viewer == Viewer::Windows
+    if !st.popout
+        && st.viewer == Viewer::Windows
         && (i.caps & proto::CAP_ALL_DISPLAYS != 0 || i.display_id == proto::ALL_DISPLAYS)
     {
         tabs.push(DisplayTab {
@@ -1049,6 +1138,8 @@ mod tests {
             game: false,
             privacy: Default::default(),
             transfers: false,
+            popout: false,
+            handoff_active: false,
         }
     }
 
@@ -1078,6 +1169,11 @@ mod tests {
         assert_eq!(Cmd::from_id(999), None);
         assert_eq!(Cmd::from_id(1599), None);
         assert_eq!(Cmd::from_id(Cmd::Power(proto::POWER_LOCK).id()), Some(Cmd::Power(proto::POWER_LOCK)));
+        assert_eq!(Cmd::from_id(Cmd::PopoutDisplay(2).id()), Some(Cmd::PopoutDisplay(2)));
+        let mut pop_st = state(Viewer::Windows, &s, Some(&st));
+        pop_st.popout = true;
+        assert_eq!(toolbar(&pop_st).len(), 4);
+        assert!(menu(MenuKind::Full, &pop_st).iter().all(|e| !matches!(e, Entry::Item { cmd: Some(Cmd::Audio | Cmd::Clipboard | Cmd::Privacy), .. })));
     }
 
     #[test]

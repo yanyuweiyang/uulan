@@ -800,7 +800,9 @@ fn host_config(cached: &mut Option<(HostConfig, bool)>) -> HostConfig {
         let need_write = cached.as_ref().is_none_or(|(c, persisted)| {
             !persisted || c.port != h.port || c.password != h.password || c.enabled != h.enabled
                 || c.show_hud != h.show_hud || c.p2p_enabled != h.p2p_enabled
-                || c.p2p_secret_key != h.p2p_secret_key || c.p2p_relay_urls != h.p2p_relay_urls
+                || c.p2p_secret_key != h.p2p_secret_key
+                || c.p2p_relay_urls != h.p2p_relay_urls
+                || c.p2p_relay_fallback != h.p2p_relay_fallback
                 || c.p2p_id_server != h.p2p_id_server
         });
         if need_write {
@@ -883,6 +885,8 @@ pub fn run_system_host() -> Result<()> {
     let mut cfg = host_config(&mut cached);
     log(format!("system host: port {}, enabled {}", cfg.port, effective(&cfg)));
     super::vdisplay::cleanup();
+    super::display_off::recover();
+    super::app_handoff::recover_pending();
     let mut warned = false;
     let server: Arc<Server> = loop {
         if stop_ev.wait(0) {

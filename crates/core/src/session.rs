@@ -24,6 +24,12 @@ pub struct SessionRequest {
     pub bitrate_override: Option<u32>,
     /// The screen the session window opens on (net::Params::screen), filled in by the platform.
     pub screen: Option<(u16, u16, u16)>,
+    /// Popout auxiliary session tied to the primary session's token.
+    pub parent_token: Option<u32>,
+    /// True when this request opens an independent secondary popout window.
+    pub popout: bool,
+    /// Optional direct LAN/overlay `ip:iroh_udp_port` hints discovered via `D_REPLY`.
+    pub p2p_hints: Vec<std::net::SocketAddr>,
 }
 
 /// T_SECURE_DESKTOP: what the viewer shows while the host can't capture its lock screen.
@@ -238,7 +244,136 @@ impl Privacy {
     }
 }
 
+/// Client-side state for an active single-app handoff transaction (`T_APP_HANDOFF` / `T_APP_STATE`).
+/// Kept strictly separate from [`Privacy`] so handoff-owned displays-off/cover never triggers
+/// `Privacy::reapply()` across in-place reconnects or legacy `PRIVACY_OFF -> COVER` fallbacks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HandoffState {
+    pub operation_id: u32,
+    pub phase: u8,
+    pub effective_privacy: u8,
+    pub title: String,
+}
+
+impl HandoffState {
+    pub fn is_active(&self) -> bool {
+        use crate::proto::*;
+        matches!(self.phase, APP_PHASE_PREPARING | APP_PHASE_ATTACHED | APP_PHASE_RESTORING)
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.phase == crate::proto::APP_PHASE_ATTACHED
+    }
+
+    pub fn begin_attach(&mut self, operation_id: u32, title: String) {
+        self.operation_id = operation_id;
+        self.phase = crate::proto::APP_PHASE_PREPARING;
+        self.effective_privacy = crate::proto::PRIVACY_OFF;
+        self.title = title;
+    }
+
+    pub fn begin_detach(&mut self, operation_id: u32) {
+        if operation_id > self.operation_id {
+            self.operation_id = operation_id;
+        }
+        self.phase = crate::proto::APP_PHASE_RESTORING;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Applies an incoming `T_APP_STATE` from the host. Returns an optional user-facing toast.
+    pub fn on_state(&mut self, st: &crate::proto::AppHandoffState) -> Option<String> {
+        use crate::proto::*;
+        if st.operation_id != 0 && self.operation_id != 0 && st.operation_id < self.operation_id {
+            return None;
+        }
+        if st.operation_id != 0 {
+            self.operation_id = st.operation_id;
+        }
+        match st.phase {
+            APP_PHASE_PREPARING => {
+                self.phase = APP_PHASE_PREPARING;
+                if !st.title.is_empty() {
+                    self.title = st.title.clone();
+                }
+                if !st.message.is_empty() {
+                    Some(st.message.clone())
+                } else {
+                    Some("正在准备接力应用…".into())
+                }
+            }
+            APP_PHASE_ATTACHED => {
+                self.phase = APP_PHASE_ATTACHED;
+                self.effective_privacy = st.effective_privacy;
+                if !st.title.is_empty() {
+                    self.title = st.title.clone();
+                }
+                if !st.message.is_empty() {
+                    Some(st.message.clone())
+                } else if st.effective_privacy == PRIVACY_DISPLAYS_OFF {
+                    Some(format!("已接力「{}」（对方实体屏已熄屏）", self.title))
+                } else if st.effective_privacy == PRIVACY_ON {
+                    Some(format!("已接力「{}」（已改用隐私屏遮盖）", self.title))
+                } else {
+                    Some(format!("已接力「{}」", self.title))
+                }
+            }
+            APP_PHASE_RESTORING => {
+                self.phase = APP_PHASE_RESTORING;
+                Some(if st.message.is_empty() { "正在归还应用并恢复对方显示器…".into() } else { st.message.clone() })
+            }
+            APP_PHASE_DETACHED | APP_PHASE_EXITED | APP_PHASE_FAILED => {
+                let was_active = self.is_active();
+                let prev_title = std::mem::take(&mut self.title);
+                self.phase = APP_PHASE_DETACHED;
+                self.effective_privacy = PRIVACY_OFF;
+                if !st.message.is_empty() {
+                    Some(st.message.clone())
+                } else if st.phase == APP_PHASE_EXITED {
+                    Some(format!("远端应用「{}」已关闭，已恢复对方显示器", if st.title.is_empty() { &prev_title } else { &st.title }))
+                } else if st.reason == APP_REASON_HOST_HOTKEY {
+                    Some("对方按快捷键退出了接力，已恢复原显示器".into())
+                } else if st.phase == APP_PHASE_FAILED {
+                    Some("接力应用失败".into())
+                } else if was_active {
+                    Some("已归还应用并恢复完整桌面".into())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 impl SessionRequest {
+    /// Builds a popout request for secondary display `display` tied to `parent_token`.
+    pub fn for_popout(&self, parent_token: u32, display: &crate::proto::DisplayInfo) -> SessionRequest {
+        let mut settings = self.settings.clone();
+        settings.fullscreen = false;
+        settings.audio = false;
+        settings.clipboard = false;
+        SessionRequest {
+            wan: self.wan,
+            addr: self.addr.clone(),
+            port: self.port,
+            password: self.password.clone(),
+            display_id: display.id,
+            native: Some((display.width as u32, display.height as u32)),
+            host_os: self.host_os,
+            settings,
+            hevc_available: self.hevc_available,
+            size_override: None,
+            bitrate_override: None,
+            screen: None,
+            parent_token: Some(parent_token),
+            popout: true,
+            p2p_hints: self.p2p_hints.clone(),
+        }
+    }
+
     /// Asks the host for its display sizes if the launcher didn't know them, so that
     /// "native"/4K picks the right codec and bitrate.
     pub fn resolve_native(&mut self) {
@@ -274,6 +409,11 @@ impl SessionRequest {
             p.bitrate_kbps = b;
         }
         p.screen = self.screen;
+        p.parent_token = self.parent_token;
+        if self.popout {
+            p.audio = false;
+            p.clipboard = false;
+        }
         // Game mode moves the Mac pointer relatively; without a local cursor the user
         // would not see it, so draw it into the video.
         p.cursor_in_video |= game_mode;
@@ -433,6 +573,7 @@ mod tests {
             viewport: None,
             screen: None,
             regions: false,
+            parent_token: None,
         };
         let e = connect("127.0.0.1", port, &p).err().expect("connect should fail");
         host.join().unwrap();
@@ -447,5 +588,43 @@ mod tests {
         // An older host: the status alone.
         assert_eq!(refused_by(vec![3]), OLD_HOST_START_FAILED);
         assert!(refused_by(vec![1]).starts_with("密码不对"));
+    }
+
+    #[test]
+    fn handoff_state_is_isolated_from_privacy_reapply() {
+        use crate::proto::*;
+        let p = Privacy::default();
+        let mut h = HandoffState::default();
+        h.begin_attach(1, "VS Code".into());
+        assert!(h.is_active());
+        let note = h.on_state(&AppHandoffState {
+            operation_id: 1,
+            phase: APP_PHASE_ATTACHED,
+            reason: APP_REASON_NONE,
+            effective_privacy: PRIVACY_DISPLAYS_OFF,
+            title: "VS Code".into(),
+            message: String::new(),
+        });
+        assert!(note.unwrap().contains("熄屏"));
+        assert!(h.is_attached());
+        // Manual privacy state stayed untouched, so reconnect will never re-enable display-off.
+        assert_eq!(p.reapply(), None);
+        // Stale op is ignored after newer op begins.
+        h.begin_detach(2);
+        assert_eq!(
+            h.on_state(&AppHandoffState {
+                operation_id: 1,
+                phase: APP_PHASE_ATTACHED,
+                reason: APP_REASON_NONE,
+                effective_privacy: PRIVACY_DISPLAYS_OFF,
+                title: "Stale".into(),
+                message: String::new(),
+            }),
+            None
+        );
+        // Disconnect clears handoff completely.
+        h.reset();
+        assert!(!h.is_active());
+        assert_eq!(p.reapply(), None);
     }
 }

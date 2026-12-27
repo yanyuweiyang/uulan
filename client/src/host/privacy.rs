@@ -69,6 +69,7 @@ pub struct Overlay {
     pending_image: Arc<Mutex<PendingPicture>>,
     uiaccess: bool,
     picture: bool,
+    hotkey_installed: bool,
 }
 
 /// The picture, ready to draw (a top-down premultiplied BGRA DIB).
@@ -372,6 +373,10 @@ impl Overlay {
         )
     }
 
+    pub fn hotkey_installed(&self) -> bool {
+        self.hotkey_installed
+    }
+
     /// Replaces (or clears, when None) the picture on the running privacy windows. Decoded on a
     /// thread of its own: the privacy thread runs the Ctrl+Alt+P keyboard hook, which must answer
     /// every key at once (Windows drops a hook that keeps the keyboard waiting).
@@ -445,7 +450,7 @@ impl Overlay {
             // Thread timer (not tied to wins[0]): survives rebuilds and retries if a display
             // change left wins empty for a moment.
             let timer = SetTimer(None, 0, 500, None);
-            let _ = tx.send(Ok((GetCurrentThreadId(), has_picture)));
+            let _ = tx.send(Ok((GetCurrentThreadId(), has_picture, keyboard.is_some())));
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if msg.message == WM_TIMER && (msg.wParam.0 == timer || msg.wParam.0 == TIMER_TOPMOST) {
@@ -504,12 +509,13 @@ impl Overlay {
             PICTURE.with(|p| p.borrow_mut().take());
         })?;
         match rx.recv() {
-            Ok(Ok((thread_id, picture))) => Ok(Overlay {
+            Ok(Ok((thread_id, picture, hotkey_installed))) => Ok(Overlay {
                 thread_id,
                 thread: Some(thread),
                 pending_image,
                 uiaccess: has_uiaccess(),
                 picture,
+                hotkey_installed,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();

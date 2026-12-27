@@ -206,6 +206,7 @@ fn menu_glyph(i: Icon) -> u16 {
         Icon::Minimize => 0xE921,       // ChromeMinimize
         Icon::Disconnect => 0xE7E8,     // PowerButton
         Icon::Power => 0xE7E8,          // PowerButton
+        Icon::AppHandoff => 0xE8A7,     // OpenInNewWindow
     }
 }
 
@@ -437,6 +438,7 @@ impl Ui {
                 .into_iter()
                 .map(|t| {
                     let glyph = match t.tool {
+                        Tool::AppDetach => 0xE7A7,
                         Tool::Quality => 0xE7F4,
                         Tool::Keys => 0xE765,
                         Tool::Files => 0xE8B7,
@@ -445,7 +447,7 @@ impl Ui {
                         Tool::Fullscreen => if t.active { 0xE73F } else { 0xE740 },
                         Tool::More => 0xE712,
                     };
-                    let active = t.tool == Tool::Stats && t.active;
+                    let active = (t.tool == Tool::Stats && t.active) || t.tool == Tool::AppDetach;
                     Item { btn: Btn::Tool(t.tool), glyph, label: t.label, active }
                 })
                 .collect()

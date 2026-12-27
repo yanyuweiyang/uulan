@@ -413,7 +413,7 @@ impl VaDecoder {
                 .CreateVideoDecoder(&desc, &config)
                 .with_context(|| format!("CreateVideoDecoder (HEVC {fmt_label} {}x{})", sps.width, sps.height))?;
             // The DXVA HEVC spec asks for 128-aligned surfaces.
-            let td = D3D11_TEXTURE2D_DESC {
+            let mut td = D3D11_TEXTURE2D_DESC {
                 Width: (sps.width + 127) & !127,
                 Height: (sps.height + 127) & !127,
                 MipLevels: 1,
@@ -421,12 +421,15 @@ impl VaDecoder {
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_DECODER.0 as u32,
+                BindFlags: (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
             let mut texture = None;
-            self.device.CreateTexture2D(&td, None, Some(&mut texture)).context("CreateTexture2D (decoder surfaces)")?;
+            if self.device.CreateTexture2D(&td, None, Some(&mut texture)).is_err() {
+                td.BindFlags = D3D11_BIND_DECODER.0 as u32;
+                self.device.CreateTexture2D(&td, None, Some(&mut texture)).context("CreateTexture2D (decoder surfaces)")?;
+            }
             let texture = texture.unwrap();
             let mut views = Vec::with_capacity(count);
             for i in 0..count {

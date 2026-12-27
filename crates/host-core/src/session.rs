@@ -419,8 +419,10 @@ pub struct Session {
     audio: Mutex<Option<Box<dyn Service>>>,
     privacy: OnceLock<Arc<PrivacyCtl>>,
     inbox: Mutex<TelemetryInbox>,
+    is_aux: bool,
     pub(crate) started: AtomicBool,
     pub(crate) stopped: AtomicBool,
+    cleanup: Arc<(Mutex<bool>, Condvar)>,
 }
 
 /// Runs its function once both parties are done, on the thread of the second.
@@ -453,7 +455,27 @@ impl Session {
     }
 
     pub(crate) fn blocks_display_setup(&self, req: &DisplayRequest) -> bool {
-        self.privacy.get().is_some_and(|p| p.is_dark()) || self.platform.get().is_some_and(|p| p.blocks_display_setup(req))
+        self.privacy.get().is_some_and(|p| p.is_dark() || p.is_handoff_active())
+            || self.platform.get().is_some_and(|p| p.blocks_display_setup(req))
+    }
+
+    pub(crate) fn is_handoff_active(&self) -> bool {
+        self.privacy.get().is_some_and(|p| p.is_handoff_active())
+    }
+
+    /// Waits (bounded) for this stopped session's display/window cleanup to complete so a new
+    /// session does not race `host.open()` against an in-flight display restore.
+    pub(crate) fn wait_cleanup(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.cleanup;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            done = cv.wait_timeout(done, rem).unwrap().0;
+        }
     }
 
     fn wait_file_link(&self, timeout: Duration) -> Option<FileLink> {
@@ -499,10 +521,14 @@ impl Session {
         // it needs till then, goes last either way.
         let platform = self.platform.get().cloned();
         let may_wait = platform.as_ref().is_none_or(|p| p.may_wait_here());
+        let cleanup = self.cleanup.clone();
         let let_go = Arc::new(AfterBoth::new(move || {
             if let Some(p) = platform {
                 p.stop();
             }
+            let (lock, cv) = &*cleanup;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
         }));
         let privacy_down = let_go.clone();
         match self.privacy.get() {
@@ -725,6 +751,11 @@ impl Session {
                     (Some(w), Some(h), Some(s)) if w > 0 && h > 0 => Some((w, h, s)),
                     _ => None,
                 };
+                if mode == PRIVACY_MODE_DISPLAYS_OFF && !self.is_aux {
+                    if let Some(srv) = self.server.upgrade() {
+                        srv.stop_all_aux("primary entered display-off", BYE_CLOSED_ON_HOST);
+                    }
+                }
                 if let Some(p) = self.privacy.get() {
                     p.request(mode, screen);
                 }
@@ -732,6 +763,24 @@ impl Session {
             T_PRIVACY_IMAGE => {
                 if let Some(p) = self.privacy.get() {
                     p.image_chunk(&mut r);
+                }
+            }
+            T_APP_LIST_REQ => {
+                if self.is_aux || self.ext_flags & CAP_APP_HANDOFF == 0 {
+                    return;
+                }
+                let Some(request_id) = r.u32() else { return };
+                if let Some(p) = self.privacy.get() {
+                    p.list_apps(request_id);
+                }
+            }
+            T_APP_HANDOFF => {
+                if self.is_aux || self.ext_flags & CAP_APP_HANDOFF == 0 {
+                    return;
+                }
+                let Some(req) = decode_app_handoff(body) else { return };
+                if let Some(p) = self.privacy.get() {
+                    p.app_handoff(req);
                 }
             }
             T_POWER_ACTION => {
@@ -863,15 +912,23 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     if ty == FILE_HELLO {
         return files_connect(&server, stream, ip, &body);
     }
-    if ty != T_HELLO {
+    let (is_aux, parent_token, hello_body) = if ty == T_POPOUT_HELLO {
+        if body.len() < 4 {
+            return;
+        }
+        let parent = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        (true, Some(parent), &body[4..])
+    } else if ty == T_HELLO {
+        (false, None, &body[..])
+    } else {
         return;
-    }
+    };
     let host = server.host.clone();
     let who = host.who();
     let refuse = |rd: &mut TcpStream, status: u8, why: &str| {
         let _ = write_msg(rd, T_HELLO_ACK, &hello::refusal(status, why));
     };
-    let hello = match Hello::parse(&body) {
+    let hello = match Hello::parse(hello_body) {
         Ok(h) => h,
         Err(HelloError::Version(v)) => {
             log(format!("client protocol v{v}, host v{VERSION}: rejected"));
@@ -882,20 +939,27 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
             return refuse(&mut rd, 3, &reason::bad_hello(who));
         }
     };
-    if let Err(status) = server.authenticate(ip, &hello.password) {
-        let why = if status == 3 { "尝试次数过多，请稍后重试" } else { "" };
-        return refuse(&mut rd, status, why);
+    if !is_aux {
+        if let Err(status) = server.authenticate(ip, &hello.password) {
+            let why = if status == 3 { "尝试次数过多，请稍后重试" } else { "" };
+            return refuse(&mut rd, status, why);
+        }
     }
     // A viewer whose network died must not hold the send lock (and so the disconnect) for long.
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let fps = hello.fps.clamp(10, server.opts.max_fps);
     let kbps = hello.kbps.clamp(2_000, server.opts.max_kbps);
-    let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen };
-    // If the outgoing session has its displays dark, or holds a virtual display of another
-    // size, end it first so this one sees the real displays or can make its own.
-    server.release_before_display_setup(&req);
+    let req = DisplayRequest { display_id: hello.display_id, req: hello.req, fps, screen: hello.screen, aux: is_aux };
+    if !is_aux {
+        // If the outgoing session has its displays dark, or holds a virtual display of another
+        // size, end it first so this one sees the real displays or can make its own.
+        server.release_before_display_setup(&req);
+    }
 
-    let mut granted = hello::grant(hello.flags, host.files().is_some());
+    let mut granted = hello::grant(hello.flags, !is_aux && host.files().is_some());
+    if is_aux {
+        granted &= !(F_AUDIO | F_CLIPBOARD | F_FILE_CLIP | F_FILE_CLIP_BIDIR | F_FILE_BROWSE);
+    }
     let telemetry = granted & F_TELEMETRY != 0;
     let cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
     let token = random_token();
@@ -922,11 +986,19 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         audio: Mutex::new(None),
         privacy: OnceLock::new(),
         inbox: Mutex::new(TelemetryInbox::default()),
+        is_aux,
         started: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
+        cleanup: Arc::new((Mutex::new(false), Condvar::new())),
     });
     let _ = link.session.set(Arc::downgrade(&session));
-    server.activate(&session);
+    if let Some(parent) = parent_token {
+        if let Err(why) = server.register_aux(parent, ip, &session) {
+            return refuse(&mut rd, 3, why);
+        }
+    } else {
+        server.activate(&session);
+    }
 
     let end = |session: &Arc<Session>, why: &str| {
         session.stop(why, 0);
@@ -984,6 +1056,14 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     if wan_mode {
         server.udp.set_packet_size(token, PacketSize::Tiny);
         server.udp.set_pace_mbps(pace.mbps() as u64);
+    }
+    if ext_flags & CAP_P2P_FRAME_STREAMS != 0 {
+        server.udp.set_loopback_fast(token, true);
+        server.udp.set_fec_mode(token, crate::udp::FecMode::Off);
+    } else if ext_flags & CAP_FEC_RS != 0 {
+        server.udp.set_fec_mode(token, crate::udp::FecMode::Rs);
+    } else if ext_flags & CAP_FEC != 0 {
+        server.udp.set_fec_mode(token, crate::udp::FecMode::Xor);
     }
     let riv = hello.riv && (host.caps() & CAP_RIV != 0);
     let stream = if riv { 0 } else { hello.grant_stream(host.caps()) };
@@ -1081,12 +1161,15 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
         granted & F_FILE_CLIP != 0,
         granted & F_FILE_CLIP_BIDIR != 0,
     ));
-    server.status(Some(status.clone()));
+    if !is_aux {
+        server.status(Some(status.clone()));
+    }
     if let Some(t) = &server.tlog {
         t.event(
             "session_start",
             json!({
                 "peer": ip.to_string(),
+                "aux": is_aux,
                 "display": display_name,
                 "width": info.size.0,
                 "height": info.size.1,
@@ -1103,17 +1186,32 @@ pub(crate) fn run(server: Arc<Server>, stream: TcpStream) {
     }
 
     // Messages the adapters send (pointer shapes, clipboard) only after HelloAck is on the wire.
-    let _ = session.privacy.set(PrivacyCtl::new(platform.privacy(), &link));
+    if !is_aux {
+        let srv_weak = Arc::downgrade(&server);
+        let on_before_dark: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(srv) = srv_weak.upgrade() {
+                srv.stop_all_aux("primary entered app-handoff", BYE_CLOSED_ON_HOST);
+            }
+        });
+        let input_ref = session.input.lock().unwrap().clone();
+        let _ = session.privacy.set(PrivacyCtl::new_full(
+            platform.privacy(),
+            platform.app_handoff(),
+            input_ref,
+            Some(on_before_dark),
+            &link,
+        ));
+    }
     if !cursor_in_video {
         if let Some(c) = platform.start_cursor() {
             c.set_scale(geometry.cursor_scale());
             *session.cursor.lock().unwrap() = Some(c);
         }
     }
-    if granted & F_AUDIO != 0 {
+    if !is_aux && granted & F_AUDIO != 0 {
         *session.audio.lock().unwrap() = platform.start_audio(out);
     }
-    if granted & F_CLIPBOARD != 0 {
+    if !is_aux && granted & F_CLIPBOARD != 0 {
         *session.clipboard.lock().unwrap() = platform.start_clipboard(granted & F_FILE_CLIP != 0);
     }
     let (tx, rx) = channel();
@@ -1504,7 +1602,7 @@ impl Control {
                 }
             }
         }
-        if s.ext_flags & CAP_FEC != 0 {
+        if s.ext_flags & CAP_P2P_FRAME_STREAMS == 0 && (s.ext_flags & (CAP_FEC | CAP_FEC_RS) != 0) {
             let mut g = self.fec.group_size();
             for d in &deltas {
                 g = self.fec.on_delta(d);

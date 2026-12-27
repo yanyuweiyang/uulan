@@ -22,6 +22,7 @@ pub struct Injector {
     state: Mutex<State>,
     blocked: Mutex<Blocked>,
     frozen: AtomicBool,
+    transition_frozen: AtomicBool,
     /// Tells the viewer Windows drops its input to this exe (Some) or lets it through again (None).
     on_blocked: Box<dyn Fn(Option<&str>) + Send + Sync>,
 }
@@ -77,7 +78,7 @@ pub(crate) fn self_elevated() -> bool {
     *ELEVATED.get_or_init(|| token_elevated(unsafe { windows::Win32::System::Threading::GetCurrentProcess() }) == Some(true))
 }
 
-fn process_elevated(pid: u32) -> Option<bool> {
+pub(crate) fn process_elevated(pid: u32) -> Option<bool> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
@@ -109,7 +110,7 @@ fn token_elevated(process: windows::Win32::Foundation::HANDLE) -> Option<bool> {
     }
 }
 
-fn process_name(pid: u32) -> String {
+pub(crate) fn process_name(pid: u32) -> String {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
@@ -148,17 +149,31 @@ impl Injector {
             state: Mutex::new(State { pos, ..Default::default() }),
             blocked: Mutex::new(Blocked::default()),
             frozen: AtomicBool::new(false),
+            transition_frozen: AtomicBool::new(false),
             on_blocked,
         }
     }
 
     pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Relaxed) || self.transition_frozen.load(Relaxed)
+    }
+
+    pub fn is_host_frozen(&self) -> bool {
         self.frozen.load(Relaxed)
     }
 
-    /// Freezes or resumes remote input injection. When freezing, releases any held keys/buttons.
+    /// Freezes or resumes remote input injection (host HUD toggle). When freezing, releases held keys.
     pub fn set_frozen(&self, on: bool) {
         self.frozen.store(on, Relaxed);
+        if on {
+            self.release_all();
+        }
+    }
+
+    /// Freezes or resumes remote input during display/app-handoff transitions without overwriting
+    /// the host user's HUD freeze state.
+    pub fn set_transition_frozen(&self, on: bool) {
+        self.transition_frozen.store(on, Relaxed);
         if on {
             self.release_all();
         }
@@ -364,6 +379,9 @@ impl Injector {
     /// Ctrl+V, for files the viewer pasted (just put on the clipboard). A Ctrl the viewer holds
     /// stays down.
     pub fn paste(&self) {
+        if self.is_frozen() {
+            return;
+        }
         let held = {
             let st = self.state.lock().unwrap();
             st.keys.contains(&0x1D) || st.keys.contains(&0xE01D)

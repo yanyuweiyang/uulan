@@ -113,25 +113,39 @@ pub fn open(d: &Display) -> Option<(IDXGIAdapter1, IDXGIOutput1)> {
     }
 }
 
-/// The monitor on target `id` of adapter `adapter` (a display config path's target) is the
-/// Virtual Display Driver's.
+/// The monitor on target `id` of adapter `adapter` (a display config path's target) is a
+/// virtual display managed by uulan (SudoVDA).
 pub unsafe fn virtual_target(adapter: windows::Win32::Foundation::LUID, id: u32) -> bool {
+    if super::vdisplay::is_managed_target(adapter, id) {
+        return true;
+    }
     use windows::Win32::Devices::Display::*;
     let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
     tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
     tgt.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
     tgt.header.adapterId = adapter;
     tgt.header.id = id;
-    DisplayConfigGetDeviceInfo(&mut tgt.header) == 0 && is_virtual_path(&tgt.monitorDevicePath)
+    DisplayConfigGetDeviceInfo(&mut tgt.header) == 0
+        && is_virtual_monitor(&tgt.monitorDevicePath, &tgt.monitorFriendlyDeviceName)
 }
 
-/// EDID MTT 1337: \\?\DISPLAY#MTT1337#...
-fn is_virtual_path(device_path: &[u16]) -> bool {
-    wide(device_path).to_ascii_uppercase().contains("#MTT1337#")
+/// Identifies SudoVDA virtual monitors (EDID PNP ID `SMKD1CE` or friendly names) — matching both
+/// our device name (`UULAN_VDISP`) and SudoVDA's default (`SudoMakerVDD`).
+fn is_virtual_path_str(device_path: &str, friendly_name: &str) -> bool {
+    let up = device_path.to_ascii_uppercase();
+    let fn_up = friendly_name.to_ascii_uppercase();
+    up.contains("#SMKD1CE#")
+        || up.contains("#SMK") && fn_up.contains("SUDOMAKER")
+        || fn_up == "UULAN_VDISP"
+        || fn_up == "SUDOMAKERVDD"
 }
 
-/// `\\.\DISPLAYN` -> monitor model name (e.g. "DELL U2723QE"), and whether it's the Virtual
-/// Display Driver's (EDID MTT 1337: \\?\DISPLAY#MTT1337#...).
+fn is_virtual_monitor(device_path: &[u16], friendly_name: &[u16]) -> bool {
+    is_virtual_path_str(&wide(device_path), &wide(friendly_name))
+}
+
+/// `\\.\DISPLAYN` -> monitor model name (e.g. "DELL U2723QE"), and whether it's a SudoVDA virtual
+/// monitor.
 unsafe fn friendly_names() -> HashMap<String, (String, bool)> {
     use windows::Win32::Devices::Display::*;
     let mut map = HashMap::new();
@@ -161,7 +175,8 @@ unsafe fn friendly_names() -> HashMap<String, (String, bool)> {
         if DisplayConfigGetDeviceInfo(&mut tgt.header) != 0 {
             continue;
         }
-        let virt = is_virtual_path(&tgt.monitorDevicePath);
+        let virt = super::vdisplay::is_managed_target(p.targetInfo.adapterId, p.targetInfo.id)
+            || is_virtual_monitor(&tgt.monitorDevicePath, &tgt.monitorFriendlyDeviceName);
         map.insert(wide(&src.viewGdiDeviceName), (wide(&tgt.monitorFriendlyDeviceName), virt));
     }
     map
@@ -253,6 +268,15 @@ mod tests {
         let mut v = mon(2, 1920, 0, 1920, 1080, false);
         v.virt = true;
         assert!(CompositeLayout::compute(&[mon(1, 0, 0, 1920, 1080, true), v]).is_none());
+    }
+
+    #[test]
+    fn detects_sudovda_virtual_monitor_paths() {
+        assert!(is_virtual_path_str(r"\\?\DISPLAY#SMKD1CE#1&2&3", ""));
+        assert!(is_virtual_path_str(r"\\?\DISPLAY#OTHER#1", "UULAN_VDISP"));
+        assert!(is_virtual_path_str(r"\\?\DISPLAY#OTHER#1", "SudoMakerVDD"));
+        assert!(!is_virtual_path_str(r"\\?\DISPLAY#DELA1B2#1&2&3", "DELL U2723QE"));
+        assert!(!is_virtual_path_str(r"\\?\DISPLAY#MTT1337#1&2&3", "VDD by MTT"));
     }
 
     #[test]

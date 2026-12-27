@@ -136,8 +136,8 @@ pub fn stop_all() -> bool {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    // Disable our virtual monitor if a running or crashed host left it on, so the installer can
-    // overwrite MttVDD.dll without it being locked by the driver host.
+    // Remove any active uulan SudoVDA virtual monitors (and disable legacy MttVDD) so the
+    // installer can replace driver files cleanly, and recover display-off topology / cursor.
     super::host::vdisplay::disable_for_setup();
     // Also recover display-off topology and hidden cursor left by a killed host.
     super::host::display_off::recover();

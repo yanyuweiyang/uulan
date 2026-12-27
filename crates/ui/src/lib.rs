@@ -39,6 +39,48 @@ pub struct Platform {
     pub host: Option<Arc<dyn HostBackend>>,
     /// For 关于 → 导出日志 (called on a background thread).
     pub diagnostics: Arc<dyn Fn() -> Diagnostics + Send + Sync>,
+    /// For 关于 → 网络诊断 (called on a background thread with configured relay URLs).
+    pub run_doctor: Option<Arc<dyn Fn(Vec<String>) -> Result<String, String> + Send + Sync>>,
+    /// For 设置 → P2P 设置 → 测速并排序: returns `(ordered_custom_urls, human_report)`.
+    pub probe_relays: Option<Arc<dyn Fn(Vec<String>, bool) -> Result<(Vec<String>, String), String> + Send + Sync>>,
+    /// Optional external EasyTier mesh plugin controller.
+    pub easytier: Option<Arc<dyn EasyTierBackend>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EasyTierState {
+    #[default]
+    NotInstalled,
+    Stopped,
+    Starting,
+    Running,
+    Error,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EasyTierPeer {
+    pub hostname: String,
+    pub ipv4: String,
+    pub latency_ms: Option<u64>,
+    pub cost: String,
+    pub nat_type: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EasyTierStatus {
+    pub state: EasyTierState,
+    pub binary_path: Option<String>,
+    pub local_ipv4: Option<String>,
+    pub peers: Vec<EasyTierPeer>,
+    pub last_log: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Optional user-supplied EasyTier mesh VPN plugin backend.
+pub trait EasyTierBackend: Send + Sync {
+    fn status(&self) -> EasyTierStatus;
+    fn apply(&self, cfg: &uulan_core::config::EasyTierConfig) -> Result<EasyTierStatus, String>;
+    fn stop(&self);
 }
 
 /// What 导出日志 packs, from the platform.

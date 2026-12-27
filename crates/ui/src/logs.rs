@@ -251,6 +251,9 @@ mod tests {
                 system: "显卡：Microsoft Basic Render Driver".into(),
                 save_dir: Some(o.clone()),
             }),
+            run_doctor: None,
+            probe_relays: None,
+            easytier: None,
         };
         let zip = export(&platform, "允许被控：开").unwrap();
         assert_eq!(zip.parent(), Some(out.as_path()));

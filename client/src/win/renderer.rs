@@ -192,6 +192,10 @@ pub struct Renderer {
     back_rtv: Option<ID3D11RenderTargetView>,
     stage: Option<StageSurface>,
     bgra_srvs: HashMap<usize, ID3D11ShaderResourceView>,
+    nv12_srvs: HashMap<usize, (ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+    ayuv_srvs: HashMap<usize, ID3D11ShaderResourceView>,
+    yuv_copy: Option<(ID3D11Texture2D, (u32, u32, DXGI_FORMAT))>,
+    yuv_shader_disabled: bool,
     postfx: Option<PostFx>,
     postfx_failed: bool,
 }
@@ -221,6 +225,8 @@ struct StageSurface {
 struct PostFx {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    ps_nv12: ID3D11PixelShader,
+    ps_ayuv: ID3D11PixelShader,
     params: ID3D11Buffer,
     samp_linear: ID3D11SamplerState,
     samp_point: ID3D11SamplerState,
@@ -231,17 +237,23 @@ struct FxParams {
     uv_rect: [f32; 4],
     tex_info: [f32; 4],
     color: [f32; 4],
+    /// x = Texture2DArray slice, y = max U inside visible video, z = max V inside visible video, w = reserved
+    yuv_info: [f32; 4],
 }
 
 const POSTFX_SHADER: &str = r#"
-Texture2D<float4> tex0 : register(t0);
+Texture2D<float4>       tex0     : register(t0);
+Texture2DArray<float>   tex_y    : register(t1);
+Texture2DArray<float2>  tex_uv   : register(t2);
+Texture2DArray<float4>  tex_ayuv : register(t3);
 SamplerState samp_lin : register(s0);
 SamplerState samp_pt  : register(s1);
 
-    cbuffer Params : register(b0) {
+cbuffer Params : register(b0) {
     float4 uv_rect;
     float4 tex_info; // x=1/w, y=1/h, z=sharpen_weight (e.g. 0.14), w=mode (0=cas_lin, 1=linear, 2=point, 3=solid, 4=bicubic+cas)
     float4 color;
+    float4 yuv_info; // x=slice, y=max_u, z=max_v, w=0
 };
 
 struct VsOut {
@@ -259,6 +271,47 @@ VsOut vs(uint id : SV_VertexID) {
 
 float luma(float3 rgb) {
     return dot(rgb, float3(0.299, 0.587, 0.114));
+}
+
+float3 yuv709_to_rgb(float y, float2 uv) {
+    float yy = (y * 255.0 - 16.0) / 219.0;
+    float2 c = (uv * 255.0 - 128.0) / 224.0;
+    return saturate(float3(
+        yy + 1.5748 * c.y,
+        yy - 0.187324 * c.x - 0.468124 * c.y,
+        yy + 1.8556 * c.x
+    ));
+}
+
+float2 clamp_yuv(float2 uv, float2 inv_size) {
+    float2 lo = inv_size * 0.5;
+    float2 hi = max(lo, yuv_info.yz);
+    return clamp(uv, lo, hi);
+}
+
+float3 sample_nv12(SamplerState smp, float2 uv, float2 inv_size) {
+    float2 uvc = clamp_yuv(uv, inv_size);
+    float2 uv_lo = inv_size;
+    float2 uv_hi = max(uv_lo, yuv_info.yz);
+    float y = tex_y.SampleLevel(smp, float3(uvc, yuv_info.x), 0).r;
+    float2 c = tex_uv.SampleLevel(smp, float3(clamp(uv, uv_lo, uv_hi), yuv_info.x), 0).rg;
+    return yuv709_to_rgb(y, c);
+}
+
+float3 sample_ayuv(SamplerState smp, float2 uv, float2 inv_size) {
+    float2 uvc = clamp_yuv(uv, inv_size);
+    // AYUV bytes are [V, U, Y, A]; viewed as B8G8R8A8_UNORM gives .r=Y, .g=U, .b=V.
+    float4 s = tex_ayuv.SampleLevel(smp, float3(uvc, yuv_info.x), 0);
+    return yuv709_to_rgb(s.r, s.gb);
+}
+
+float3 cas_finish(float3 c, float3 n, float3 s, float3 w, float3 e, float sharpen_w) {
+    float lc = luma(c);
+    float mn = min(lc, min(min(luma(n), luma(s)), min(luma(w), luma(e))));
+    float mx = max(lc, max(max(luma(n), luma(s)), max(luma(w), luma(e))));
+    float amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
+    float weight = -sqrt(amp) * clamp(sharpen_w, 0.0, 0.18);
+    return saturate((c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight));
 }
 
 float3 sample_bicubic(float2 uv, float2 inv_size) {
@@ -294,6 +347,72 @@ float3 sample_bicubic(float2 uv, float2 inv_size) {
     return saturate(r / max(wy0 + wx0 + wcc + wx3 + wy3, 1e-5));
 }
 
+float3 sample_bicubic_nv12(float2 uv, float2 inv_size) {
+    float2 tex_size = 1.0 / max(inv_size, 1e-6);
+    float2 pos = uv * tex_size;
+    float2 center = floor(pos - 0.5) + 0.5;
+    float2 f = pos - center;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 tc12 = (center + w2 / max(w12, 1e-5)) * inv_size;
+    float2 tc0 = (center - 1.0) * inv_size;
+    float2 tc3 = (center + 2.0) * inv_size;
+
+    float wy0 = w12.x * w0.y;
+    float wx0 = w0.x * w12.y;
+    float wcc = w12.x * w12.y;
+    float wx3 = w3.x * w12.y;
+    float wy3 = w12.x * w3.y;
+
+    float3 r =
+        sample_nv12(samp_lin, float2(tc12.x, tc0.y), inv_size) * wy0 +
+        sample_nv12(samp_lin, float2(tc0.x, tc12.y), inv_size) * wx0 +
+        sample_nv12(samp_lin, float2(tc12.x, tc12.y), inv_size) * wcc +
+        sample_nv12(samp_lin, float2(tc3.x, tc12.y), inv_size) * wx3 +
+        sample_nv12(samp_lin, float2(tc12.x, tc3.y), inv_size) * wy3;
+    return saturate(r / max(wy0 + wx0 + wcc + wx3 + wy3, 1e-5));
+}
+
+float3 sample_bicubic_ayuv(float2 uv, float2 inv_size) {
+    float2 tex_size = 1.0 / max(inv_size, 1e-6);
+    float2 pos = uv * tex_size;
+    float2 center = floor(pos - 0.5) + 0.5;
+    float2 f = pos - center;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 tc12 = (center + w2 / max(w12, 1e-5)) * inv_size;
+    float2 tc0 = (center - 1.0) * inv_size;
+    float2 tc3 = (center + 2.0) * inv_size;
+
+    float wy0 = w12.x * w0.y;
+    float wx0 = w0.x * w12.y;
+    float wcc = w12.x * w12.y;
+    float wx3 = w3.x * w12.y;
+    float wy3 = w12.x * w3.y;
+
+    float3 r =
+        sample_ayuv(samp_lin, float2(tc12.x, tc0.y), inv_size) * wy0 +
+        sample_ayuv(samp_lin, float2(tc0.x, tc12.y), inv_size) * wx0 +
+        sample_ayuv(samp_lin, float2(tc12.x, tc12.y), inv_size) * wcc +
+        sample_ayuv(samp_lin, float2(tc3.x, tc12.y), inv_size) * wx3 +
+        sample_ayuv(samp_lin, float2(tc12.x, tc3.y), inv_size) * wy3;
+    return saturate(r / max(wy0 + wx0 + wcc + wx3 + wy3, 1e-5));
+}
+
 float4 ps(VsOut i) : SV_Target {
     if (tex_info.w > 2.5 && tex_info.w < 3.5) {
         return color;
@@ -307,12 +426,7 @@ float4 ps(VsOut i) : SV_Target {
         float3 s = tex0.SampleLevel(samp_lin, i.uv + float2(0.0,  tex_info.y), 0).rgb;
         float3 w = tex0.SampleLevel(samp_lin, i.uv + float2(-tex_info.x, 0.0), 0).rgb;
         float3 e = tex0.SampleLevel(samp_lin, i.uv + float2( tex_info.x, 0.0), 0).rgb;
-        float lc = luma(c);
-        float mn = min(lc, min(min(luma(n), luma(s)), min(luma(w), luma(e))));
-        float mx = max(lc, max(max(luma(n), luma(s)), max(luma(w), luma(e))));
-        float amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
-        float weight = -sqrt(amp) * clamp(tex_info.z, 0.0, 0.18);
-        return float4(saturate((c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight)), 1.0);
+        return float4(cas_finish(c, n, s, w, e, tex_info.z), 1.0);
     }
     if (tex_info.w > 1.5) {
         return float4(tex0.SampleLevel(samp_pt, i.uv, 0).rgb, 1.0);
@@ -325,14 +439,65 @@ float4 ps(VsOut i) : SV_Target {
     float3 s = tex0.SampleLevel(samp_lin, i.uv + float2(0.0,  tex_info.y), 0).rgb;
     float3 w = tex0.SampleLevel(samp_lin, i.uv + float2(-tex_info.x, 0.0), 0).rgb;
     float3 e = tex0.SampleLevel(samp_lin, i.uv + float2( tex_info.x, 0.0), 0).rgb;
+    return float4(cas_finish(c, n, s, w, e, tex_info.z), 1.0);
+}
 
-    float lc = luma(c);
-    float mn = min(lc, min(min(luma(n), luma(s)), min(luma(w), luma(e))));
-    float mx = max(lc, max(max(luma(n), luma(s)), max(luma(w), luma(e))));
-    float amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-4));
-    float weight = -sqrt(amp) * clamp(tex_info.z, 0.0, 0.18);
-    float3 out_rgb = saturate((c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight));
-    return float4(out_rgb, 1.0);
+float4 ps_nv12(VsOut i) : SV_Target {
+    if (tex_info.w > 2.5 && tex_info.w < 3.5) {
+        return color;
+    }
+    if (tex_info.w > 3.5) {
+        float3 c = sample_bicubic_nv12(i.uv, tex_info.xy);
+        if (tex_info.z <= 0.001) {
+            return float4(c, 1.0);
+        }
+        float3 n = sample_nv12(samp_lin, i.uv + float2(0.0, -tex_info.y), tex_info.xy);
+        float3 s = sample_nv12(samp_lin, i.uv + float2(0.0,  tex_info.y), tex_info.xy);
+        float3 w = sample_nv12(samp_lin, i.uv + float2(-tex_info.x, 0.0), tex_info.xy);
+        float3 e = sample_nv12(samp_lin, i.uv + float2( tex_info.x, 0.0), tex_info.xy);
+        return float4(cas_finish(c, n, s, w, e, tex_info.z), 1.0);
+    }
+    if (tex_info.w > 1.5) {
+        return float4(sample_nv12(samp_pt, i.uv, tex_info.xy), 1.0);
+    }
+    if (tex_info.w > 0.5) {
+        return float4(sample_nv12(samp_lin, i.uv, tex_info.xy), 1.0);
+    }
+    float3 c = sample_nv12(samp_lin, i.uv, tex_info.xy);
+    float3 n = sample_nv12(samp_lin, i.uv + float2(0.0, -tex_info.y), tex_info.xy);
+    float3 s = sample_nv12(samp_lin, i.uv + float2(0.0,  tex_info.y), tex_info.xy);
+    float3 w = sample_nv12(samp_lin, i.uv + float2(-tex_info.x, 0.0), tex_info.xy);
+    float3 e = sample_nv12(samp_lin, i.uv + float2( tex_info.x, 0.0), tex_info.xy);
+    return float4(cas_finish(c, n, s, w, e, tex_info.z), 1.0);
+}
+
+float4 ps_ayuv(VsOut i) : SV_Target {
+    if (tex_info.w > 2.5 && tex_info.w < 3.5) {
+        return color;
+    }
+    if (tex_info.w > 3.5) {
+        float3 c = sample_bicubic_ayuv(i.uv, tex_info.xy);
+        if (tex_info.z <= 0.001) {
+            return float4(c, 1.0);
+        }
+        float3 n = sample_ayuv(samp_lin, i.uv + float2(0.0, -tex_info.y), tex_info.xy);
+        float3 s = sample_ayuv(samp_lin, i.uv + float2(0.0,  tex_info.y), tex_info.xy);
+        float3 w = sample_ayuv(samp_lin, i.uv + float2(-tex_info.x, 0.0), tex_info.xy);
+        float3 e = sample_ayuv(samp_lin, i.uv + float2( tex_info.x, 0.0), tex_info.xy);
+        return float4(cas_finish(c, n, s, w, e, tex_info.z), 1.0);
+    }
+    if (tex_info.w > 1.5) {
+        return float4(sample_ayuv(samp_pt, i.uv, tex_info.xy), 1.0);
+    }
+    if (tex_info.w > 0.5) {
+        return float4(sample_ayuv(samp_lin, i.uv, tex_info.xy), 1.0);
+    }
+    float3 c = sample_ayuv(samp_lin, i.uv, tex_info.xy);
+    float3 n = sample_ayuv(samp_lin, i.uv + float2(0.0, -tex_info.y), tex_info.xy);
+    float3 s = sample_ayuv(samp_lin, i.uv + float2(0.0,  tex_info.y), tex_info.xy);
+    float3 w = sample_ayuv(samp_lin, i.uv + float2(-tex_info.x, 0.0), tex_info.xy);
+    float3 e = sample_ayuv(samp_lin, i.uv + float2( tex_info.x, 0.0), tex_info.xy);
+    return float4(cas_finish(c, n, s, w, e, tex_info.z), 1.0);
 }
 "#;
 
@@ -369,10 +534,16 @@ impl PostFx {
     unsafe fn new(device: &ID3D11Device) -> Result<Self> {
         let vs_code = compile_fx(s!("vs"), s!("vs_4_0"))?;
         let ps_code = compile_fx(s!("ps"), s!("ps_4_0"))?;
+        let ps_nv12_code = compile_fx(s!("ps_nv12"), s!("ps_4_0"))?;
+        let ps_ayuv_code = compile_fx(s!("ps_ayuv"), s!("ps_4_0"))?;
         let mut vs = None;
         device.CreateVertexShader(&vs_code, None, Some(&mut vs)).context("PostFx vs")?;
         let mut ps = None;
         device.CreatePixelShader(&ps_code, None, Some(&mut ps)).context("PostFx ps")?;
+        let mut ps_nv12 = None;
+        device.CreatePixelShader(&ps_nv12_code, None, Some(&mut ps_nv12)).context("PostFx ps_nv12")?;
+        let mut ps_ayuv = None;
+        device.CreatePixelShader(&ps_ayuv_code, None, Some(&mut ps_ayuv)).context("PostFx ps_ayuv")?;
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<FxParams>() as u32,
             Usage: D3D11_USAGE_DEFAULT,
@@ -400,6 +571,8 @@ impl PostFx {
         Ok(Self {
             vs: vs.unwrap(),
             ps: ps.unwrap(),
+            ps_nv12: ps_nv12.unwrap(),
+            ps_ayuv: ps_ayuv.unwrap(),
             params: params.unwrap(),
             samp_linear,
             samp_point,
@@ -491,7 +664,8 @@ impl Renderer {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
+                // DXGI_SCALING_NONE lets borderless fullscreen enter DWM Independent Flip cleanly.
+                Scaling: DXGI_SCALING_NONE,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 Flags: Self::swapchain_flags(tearing, true).0 as u32,
@@ -500,11 +674,17 @@ impl Renderer {
             let (swapchain, waitable_flag) = match factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) {
                 Ok(sc) => (sc, true),
                 Err(_) => {
-                    desc.Flags = Self::swapchain_flags(tearing, false).0 as u32;
-                    let sc = factory
-                        .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
-                        .context("CreateSwapChainForHwnd")?;
-                    (sc, false)
+                    desc.Scaling = DXGI_SCALING_STRETCH;
+                    match factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None) {
+                        Ok(sc) => (sc, true),
+                        Err(_) => {
+                            desc.Flags = Self::swapchain_flags(tearing, false).0 as u32;
+                            let sc = factory
+                                .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
+                                .context("CreateSwapChainForHwnd")?;
+                            (sc, false)
+                        }
+                    }
                 }
             };
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_WINDOW_CHANGES);
@@ -543,6 +723,10 @@ impl Renderer {
                 back_rtv: None,
                 stage: None,
                 bgra_srvs: HashMap::new(),
+                nv12_srvs: HashMap::new(),
+                ayuv_srvs: HashMap::new(),
+                yuv_copy: None,
+                yuv_shader_disabled: false,
                 postfx: None,
                 postfx_failed: false,
             })
@@ -573,6 +757,9 @@ impl Renderer {
             vp.inputs.clear();
         }
         self.bgra_srvs.clear();
+        self.nv12_srvs.clear();
+        self.ayuv_srvs.clear();
+        self.yuv_copy = None;
     }
 
     unsafe fn ensure_vp(&mut self, in_size: (u32, u32), in_format: DXGI_FORMAT, out_size: (u32, u32)) -> Result<()> {
@@ -711,6 +898,21 @@ impl Renderer {
         sharpen_weight: f32,
         color: [f32; 4],
     ) {
+        Self::draw_fx_quad_yuv(ctx, fx, rect, uv, tex_size, mode, sharpen_weight, color, [0.0; 4]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_fx_quad_yuv(
+        ctx: &ID3D11DeviceContext,
+        fx: &PostFx,
+        rect: RECT,
+        uv: (f32, f32, f32, f32),
+        tex_size: (u32, u32),
+        mode: f32,
+        sharpen_weight: f32,
+        color: [f32; 4],
+        yuv_info: [f32; 4],
+    ) {
         let w = (rect.right - rect.left).max(1) as f32;
         let h = (rect.bottom - rect.top).max(1) as f32;
         ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -725,9 +927,200 @@ impl Renderer {
             uv_rect: [uv.0, uv.1, uv.2 - uv.0, uv.3 - uv.1],
             tex_info: [1.0 / tex_size.0.max(1) as f32, 1.0 / tex_size.1.max(1) as f32, sharpen_weight, mode],
             color,
+            yuv_info,
         };
         ctx.UpdateSubresource(&fx.params, 0, None, &params as *const _ as *const _, 0, 0);
         ctx.Draw(3, 0);
+    }
+
+    /// Single-pass 3D pixel shader rendering for NV12/AYUV decoder outputs (bypasses Video Engine).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn try_draw_yuv_shader(
+        &mut self,
+        d: &Decoded,
+        td: &D3D11_TEXTURE2D_DESC,
+        video: (u32, u32),
+        dst: RECT,
+        int_scale: bool,
+        use_bicubic: bool,
+    ) -> Option<Result<()>> {
+        if self.yuv_shader_disabled || !matches!(td.Format, DXGI_FORMAT_NV12 | DXGI_FORMAT_AYUV) {
+            return None;
+        }
+        if !self.ensure_postfx() {
+            return None;
+        }
+        let direct_srv = (td.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
+        let (tex, slice) = if direct_srv {
+            (d.texture.clone(), d.index)
+        } else {
+            // Decoder surface lacks SHADER_RESOURCE (some MFT drivers ignore MF_SA_D3D11_BINDFLAGS):
+            // copy this single slice into a reusable SRV-capable GPU texture (still skips Video Engine).
+            let support = self.device.CheckFormatSupport(td.Format).unwrap_or(0);
+            if support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 as u32 == 0 {
+                self.yuv_shader_disabled = true;
+                return None;
+            }
+            let key = (td.Width, td.Height, td.Format);
+            if !self.yuv_copy.as_ref().is_some_and(|(_, k)| *k == key) {
+                let copy_desc = D3D11_TEXTURE2D_DESC {
+                    Width: td.Width,
+                    Height: td.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: td.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut t = None;
+                if self.device.CreateTexture2D(&copy_desc, None, Some(&mut t)).is_err() {
+                    self.yuv_shader_disabled = true;
+                    return None;
+                }
+                self.nv12_srvs.clear();
+                self.ayuv_srvs.clear();
+                self.yuv_copy = Some((t.unwrap(), key));
+            }
+            let copy_tex = self.yuv_copy.as_ref().unwrap().0.clone();
+            self.ctx.CopySubresourceRegion(&copy_tex, 0, 0, 0, 0, &d.texture, d.index, None);
+            (copy_tex, 0)
+        };
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut tex_desc);
+        let tex_key = tex.as_raw() as usize;
+
+        let is_nv12 = td.Format == DXGI_FORMAT_NV12;
+        if is_nv12 && !self.nv12_srvs.contains_key(&tex_key) {
+            if self.nv12_srvs.len() > 64 {
+                self.nv12_srvs.clear();
+            }
+            let make_srv = |fmt: DXGI_FORMAT| -> Option<ID3D11ShaderResourceView> {
+                let sd = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                            FirstArraySlice: 0,
+                            ArraySize: tex_desc.ArraySize.max(1),
+                        },
+                    },
+                };
+                let mut srv = None;
+                self.device.CreateShaderResourceView(&tex, Some(&sd), Some(&mut srv)).ok()?;
+                srv
+            };
+            let (Some(sy), Some(suv)) = (make_srv(DXGI_FORMAT_R8_UNORM), make_srv(DXGI_FORMAT_R8G8_UNORM)) else {
+                self.yuv_shader_disabled = true;
+                return None;
+            };
+            self.nv12_srvs.insert(tex_key, (sy, suv));
+        } else if !is_nv12 && !self.ayuv_srvs.contains_key(&tex_key) {
+            if self.ayuv_srvs.len() > 64 {
+                self.ayuv_srvs.clear();
+            }
+            let sd = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        FirstArraySlice: 0,
+                        ArraySize: tex_desc.ArraySize.max(1),
+                    },
+                },
+            };
+            let mut srv = None;
+            if self.device.CreateShaderResourceView(&tex, Some(&sd), Some(&mut srv)).is_err() {
+                self.yuv_shader_disabled = true;
+                return None;
+            }
+            self.ayuv_srvs.insert(tex_key, srv.unwrap());
+        }
+
+        let rtv = match self.ensure_back_rtv() {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let fx = self.postfx.as_ref().unwrap();
+        let tex_sz = (tex_desc.Width.max(1), tex_desc.Height.max(1));
+        let vis_w = video.0.min(tex_desc.Width).max(1) as f32;
+        let vis_h = video.1.min(tex_desc.Height).max(1) as f32;
+        let sx = vis_w / tex_sz.0 as f32;
+        let sy = vis_h / tex_sz.1 as f32;
+        let yuv_info = [
+            slice as f32,
+            (vis_w - 0.5) / tex_sz.0 as f32,
+            (vis_h - 0.5) / tex_sz.1 as f32,
+            0.0,
+        ];
+
+        let ctx = &self.ctx;
+        ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+        ctx.IASetInputLayout(None);
+        ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx.VSSetShader(&fx.vs, None);
+        if is_nv12 {
+            let (sy_srv, suv_srv) = self.nv12_srvs[&tex_key].clone();
+            ctx.PSSetShader(&fx.ps_nv12, None);
+            ctx.PSSetShaderResources(1, Some(&[Some(sy_srv), Some(suv_srv)]));
+        } else {
+            let s_srv = self.ayuv_srvs[&tex_key].clone();
+            ctx.PSSetShader(&fx.ps_ayuv, None);
+            ctx.PSSetShaderResources(3, Some(&[Some(s_srv)]));
+        }
+        ctx.VSSetConstantBuffers(0, Some(&[Some(fx.params.clone())]));
+        ctx.PSSetConstantBuffers(0, Some(&[Some(fx.params.clone())]));
+        ctx.PSSetSamplers(0, Some(&[Some(fx.samp_linear.clone()), Some(fx.samp_point.clone())]));
+        ctx.RSSetState(None);
+        ctx.OMSetBlendState(None, None, 0xffff_ffff);
+        ctx.OMSetDepthStencilState(None, 0);
+        ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+
+        let uv = self.viewport.visible_uv_rect();
+        let uv_scaled = (uv.0 * sx, uv.1 * sy, uv.2 * sx, uv.3 * sy);
+        let (mode, weight) = if int_scale {
+            (2.0, 0.0)
+        } else if use_bicubic {
+            (4.0, if self.sharpen { 0.12 } else { 0.0 })
+        } else if self.sharpen {
+            (0.0, 0.14)
+        } else {
+            (1.0, 0.0)
+        };
+        Self::draw_fx_quad_yuv(ctx, fx, dst, uv_scaled, tex_sz, mode, weight, [0.0; 4], yuv_info);
+
+        if let Some(mm) = self.viewport.minimap_rect(self.size, video) {
+            let outer = RECT { left: mm.left - 2, top: mm.top - 2, right: mm.right + 2, bottom: mm.bottom + 2 };
+            Self::draw_rect_outline(ctx, fx, outer, 2, [0.85, 0.88, 0.94, 1.0]);
+            Self::draw_fx_quad_yuv(ctx, fx, mm, (0.0, 0.0, sx, sy), tex_sz, 1.0, 0.0, [0.0; 4], yuv_info);
+            let mw = (mm.right - mm.left) as f32;
+            let mh = (mm.bottom - mm.top) as f32;
+            let box_rect = RECT {
+                left: mm.left + (uv.0 * mw).round() as i32,
+                top: mm.top + (uv.1 * mh).round() as i32,
+                right: mm.left + (uv.2 * mw).round() as i32,
+                bottom: mm.top + (uv.3 * mh).round() as i32,
+            };
+            Self::draw_rect_outline(ctx, fx, box_rect, 2, [0.22, 0.78, 1.0, 1.0]);
+        }
+
+        ctx.OMSetRenderTargets(None, None);
+        ctx.PSSetShaderResources(1, Some(&[None, None, None]));
+
+        let (interval, flags) = if self.vsync {
+            (1, DXGI_PRESENT(0))
+        } else if self.tearing {
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (0, DXGI_PRESENT(0))
+        };
+        Some(self.swapchain.Present(interval, flags).ok().context("Present"))
     }
 
     unsafe fn draw_rect_outline(
@@ -854,6 +1247,10 @@ impl Renderer {
                 };
                 self.swapchain.Present(interval, flags).ok().context("Present")?;
                 return Ok(());
+            }
+
+            if let Some(res) = self.try_draw_yuv_shader(d, &td, video, dst, int_scale, use_bicubic) {
+                return res;
             }
 
             let stage_size = if !use_fx {
@@ -1077,6 +1474,25 @@ mod tests {
         unsafe {
             assert!(!compile_fx(s!("vs"), s!("vs_4_0")).unwrap().is_empty());
             assert!(!compile_fx(s!("ps"), s!("ps_4_0")).unwrap().is_empty());
+            assert!(!compile_fx(s!("ps_nv12"), s!("ps_4_0")).unwrap().is_empty());
+            assert!(!compile_fx(s!("ps_ayuv"), s!("ps_4_0")).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn bt709_studio_yuv_rgb_roundtrip() {
+        // Matches yuv709_to_rgb in POSTFX_SHADER and rgb_to_yuv709 in host capture shader.
+        for (r, g, b) in [(0.0f32, 0.0, 0.0), (1.0, 1.0, 1.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.4, 0.7, 0.2)] {
+            let y = (16.0 + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b)) / 255.0;
+            let cb = (128.0 + 224.0 * (-0.114572 * r - 0.385428 * g + 0.5 * b)) / 255.0;
+            let cr = (128.0 + 224.0 * (0.5 * r - 0.454153 * g - 0.045847 * b)) / 255.0;
+            let yy = (y * 255.0 - 16.0) / 219.0;
+            let cx = (cb * 255.0 - 128.0) / 224.0;
+            let cy = (cr * 255.0 - 128.0) / 224.0;
+            let rr = (yy + 1.5748 * cy).clamp(0.0, 1.0);
+            let gg = (yy - 0.187324 * cx - 0.468124 * cy).clamp(0.0, 1.0);
+            let bb = (yy + 1.8556 * cx).clamp(0.0, 1.0);
+            assert!((rr - r).abs() < 0.005 && (gg - g).abs() < 0.005 && (bb - b).abs() < 0.005, "rgb=({r},{g},{b}) got=({rr},{gg},{bb})");
         }
     }
 }

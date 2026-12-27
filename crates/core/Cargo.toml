@@ -1,6 +1,6 @@
 [package]
 name = "uulan-core"
-version = "1.0.5"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/jizizr/uulan"
@@ -13,6 +13,7 @@ ed25519-dalek = { version = "2", default-features = false }
 form_urlencoded = "1"
 opus-rs = "0.1.42"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+reed-solomon-simd = "3.1.0"
 anyhow = "1"
 socket2 = "0.5"
 serde = { version = "1", features = ["derive"] }

@@ -14,10 +14,11 @@ use crate::net::now_us;
 use crate::proto::*;
 use anyhow::Result;
 use std::any::Any;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uulan_host_core::stats::StageSampler;
 use uulan_host_core::stream::{base_size, effective_kbps, window_size};
@@ -43,7 +44,10 @@ impl Host for WinHost {
             | CAP_FEC
             | CAP_WAN_MODE
             | CAP_OPUS_AUDIO
-            | CAP_P2P_FRAME_STREAMS;
+            | CAP_P2P_FRAME_STREAMS
+            | CAP_FEC_RS
+            | CAP_POPOUT
+            | CAP_APP_HANDOFF;
         #[cfg(target_arch = "x86_64")]
         {
             c |= CAP_RIV;
@@ -73,6 +77,32 @@ impl Host for WinHost {
 
     fn open(&self, req: &DisplayRequest, link: Arc<SessionLink>) -> Result<Box<dyn HostSession>, Refusal> {
         let want = super::vdisplay::Spec::new(req.screen, req.req, req.fps);
+        if req.aux {
+            if req.display_id == ALL_DISPLAYS {
+                return Err(Refusal { status: 3, why: "独立副窗不支持「全部屏幕」".into() });
+            }
+            let all = displays::all();
+            let Some(display) = all.iter().find(|d| d.id == req.display_id).cloned() else {
+                log(format!("aux session: requested display {} not found", req.display_id));
+                return Err(Refusal { status: 3, why: reason::NO_DISPLAY.into() });
+            };
+            let l = link.clone();
+            let inj = Arc::new(Injector::new(display.rect, Box::new(move |app: Option<&str>| l.input_blocked(app))));
+            return Ok(Box::new(WinSession {
+                link,
+                all,
+                home: display,
+                composite: None,
+                want,
+                aux: true,
+                input: inj,
+                hud: Arc::new(Mutex::new(None)),
+                video: Mutex::new(None),
+                virtual_display: Mutex::new(None),
+                awake: Mutex::new(None),
+                pointer: Mutex::new(None),
+            }));
+        }
         // Monitors that idle turned off come back on, and stay on while the session runs
         // (power.rs): one in deep standby may have dropped off the desktop, leaving nothing.
         let awake = super::power::Awake::hold();
@@ -138,7 +168,7 @@ impl Host for WinHost {
             let opts = super::hud::Options {
                 peer: "远程控制中".into(),
                 on_toggle_freeze: Arc::new(move || {
-                    let now = !inj_hud.is_frozen();
+                    let now = !inj_hud.is_host_frozen();
                     inj_hud.set_frozen(now);
                     link_hud.input_frozen(now);
                     log(if now { "host HUD: remote input frozen" } else { "host HUD: remote input resumed" });
@@ -159,6 +189,7 @@ impl Host for WinHost {
             home: display,
             composite,
             want,
+            aux: false,
             input: inj,
             hud,
             video: Mutex::new(None),
@@ -197,6 +228,8 @@ struct WinSession {
     composite: Option<displays::CompositeLayout>,
     /// The virtual monitor this viewer wants (its screen).
     want: super::vdisplay::Spec,
+    /// Auxiliary popout session: shares primary lifecycle, no audio/clipboard/privacy/vdisplay/HUD.
+    aux: bool,
     input: Arc<Injector>,
     hud: Arc<Mutex<Option<super::hud::Hud>>>,
     video: Mutex<Option<Arc<VideoCtl>>>,
@@ -218,7 +251,9 @@ impl HostSession for WinSession {
     }
 
     fn blocks_display_setup(&self, req: &DisplayRequest) -> bool {
-        self.virtual_display.lock().unwrap().is_some() && self.want != super::vdisplay::Spec::new(req.screen, req.req, req.fps)
+        !self.aux
+            && self.virtual_display.lock().unwrap().is_some()
+            && self.want != super::vdisplay::Spec::new(req.screen, req.req, req.fps)
     }
 
     fn start_video(&self, spec: VideoSpec, out: FrameOut) -> Result<Arc<dyn Video>> {
@@ -243,10 +278,10 @@ impl HostSession for WinSession {
         });
         let (tx, rx) = sync_channel(1);
         {
-            let (ctl, display, composite) = (ctl.clone(), self.home.clone(), self.composite.clone());
+            let (ctl, display, composite, aux) = (ctl.clone(), self.home.clone(), self.composite.clone(), self.aux);
             std::thread::Builder::new()
                 .name("host-video".into())
-                .spawn(move || video_main(ctl, display, composite, spec, out, tx))?;
+                .spawn(move || video_main(ctl, display, composite, aux, spec, out, tx))?;
         }
         rx.recv().unwrap_or_else(|_| Err(reason::err(reason::VIDEO_THREAD_DIED))).map_err(|e| {
             if e.is::<SecureDesktop>() {
@@ -278,6 +313,9 @@ impl HostSession for WinSession {
     }
 
     fn start_audio(&self, out: FrameOut) -> Option<Box<dyn Service>> {
+        if self.aux {
+            return None;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         std::thread::Builder::new()
@@ -288,20 +326,36 @@ impl HostSession for WinSession {
     }
 
     fn start_clipboard(&self, files: bool) -> Option<Arc<dyn uulan_host_core::Clipboard>> {
+        if self.aux {
+            return None;
+        }
         let link = self.link.clone();
         Some(Arc::new(WinClipboard(clipboard::start(files, move |c| link.copied(c)))))
     }
 
     fn privacy(&self) -> Option<Box<dyn Privacy>> {
+        if self.aux {
+            return None;
+        }
+        let headless = self.virtual_display.lock().unwrap().is_some();
         Some(Box::new(WinPrivacy {
             overlay: None,
             dark: None,
             home: self.home.clone(),
+            active: self.home.clone(),
+            headless,
             want: self.want,
             input: self.input.clone(),
             hud: self.hud.clone(),
             video: self.video.lock().unwrap().clone(),
         }))
+    }
+
+    fn app_handoff(&self) -> Option<Box<dyn AppHandoff>> {
+        if self.aux {
+            return None;
+        }
+        Some(Box::new(super::app_handoff::WinAppHandoff::new()))
     }
 
     fn copied_files(&self) -> Result<Vec<PathBuf>, String> {
@@ -357,6 +411,9 @@ impl Input for WinInput {
     }
     fn paste(&self) {
         self.0.paste();
+    }
+    fn set_transition_frozen(&self, frozen: bool) {
+        self.0.set_transition_frozen(frozen);
     }
 }
 
@@ -414,12 +471,34 @@ impl uulan_host_core::Clipboard for WinClipboard {
     }
 }
 
+static DISPLAY_TOPOLOGY_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_SWITCH_OP: AtomicU64 = AtomicU64::new(1);
+
+fn to_active_display(d: &Display) -> ActiveDisplay {
+    ActiveDisplay {
+        id: d.id,
+        device: d.device.clone(),
+        rect: DisplayRect { left: d.rect.left, top: d.rect.top, right: d.rect.right, bottom: d.rect.bottom },
+        virt: d.virt,
+    }
+}
+
+struct DisplaySwitch {
+    #[allow(dead_code)]
+    operation_id: u64,
+    display: Display,
+    composite: Option<displays::CompositeLayout>,
+    done: Option<SyncSender<std::result::Result<ActiveDisplay, String>>>,
+}
+
 /// The privacy overlay (windows Desktop Duplication leaves out) and 熄屏: the monitors' outputs
 /// off, the session moved to a virtual monitor (display_off.rs).
 struct WinPrivacy {
     overlay: Option<super::privacy::Overlay>,
     dark: Option<super::display_off::Dark>,
     home: Display,
+    active: Display,
+    headless: bool,
     want: super::vdisplay::Spec,
     input: Arc<Injector>,
     hud: Arc<Mutex<Option<super::hud::Hud>>>,
@@ -435,14 +514,54 @@ impl WinPrivacy {
     }
 
     /// The session goes on with monitor `d` (or composite layout): input lands on it, video captures it.
-    fn switch_display(&self, d: Display, composite: Option<displays::CompositeLayout>) {
+    /// When `wait_video` is true, waits (bounded) for the video thread to confirm pipeline switch.
+    fn switch_display(
+        &mut self,
+        d: Display,
+        composite: Option<displays::CompositeLayout>,
+        wait_video: bool,
+    ) -> Result<ActiveDisplay> {
+        self.active = d.clone();
         if let Some(ref layout) = composite {
             self.input.set_composite(layout.clone());
         } else {
             self.input.set_rect(d.rect);
         }
-        if let Some(v) = &self.video {
-            *v.switch_to.lock().unwrap() = Some((d, composite));
+        let Some(v) = &self.video else {
+            return Ok(to_active_display(&d));
+        };
+        let op_id = NEXT_SWITCH_OP.fetch_add(1, Relaxed);
+        if wait_video && !v.stopped() {
+            let (tx, rx) = sync_channel(1);
+            let prev = v.switch_to.lock().unwrap().replace(DisplaySwitch {
+                operation_id: op_id,
+                display: d.clone(),
+                composite,
+                done: Some(tx),
+            });
+            if let Some(old) = prev {
+                if let Some(old_tx) = old.done {
+                    let _ = old_tx.send(Err("切屏请求已被更新的操作覆盖".into()));
+                }
+            }
+            match rx.recv_timeout(Duration::from_secs(8)) {
+                Ok(Ok(active)) => Ok(active),
+                Ok(Err(e)) => Err(anyhow::anyhow!(e)),
+                Err(_) => Err(anyhow::anyhow!("等待视频采集线程切换显示器超时")),
+            }
+        } else {
+            let prev = v.switch_to.lock().unwrap().replace(DisplaySwitch {
+                operation_id: op_id,
+                display: d.clone(),
+                composite,
+                done: None,
+            });
+            if let Some(old) = prev {
+                if let Some(old_tx) = old.done {
+                    let _ = old_tx.send(Err("切屏请求已被更新的操作覆盖".into()));
+                }
+            }
+            Ok(to_active_display(&d))
         }
     }
 }
@@ -467,7 +586,24 @@ impl Privacy for WinPrivacy {
         }
     }
 
-    fn displays_off(&mut self, screen: Option<(u16, u16, u16)>) -> Result<()> {
+    fn hotkey_installed(&self) -> bool {
+        self.overlay.as_ref().is_some_and(|o| o.hotkey_installed())
+    }
+
+    fn current_display(&self) -> ActiveDisplay {
+        to_active_display(&self.active)
+    }
+
+    fn is_headless(&self) -> bool {
+        self.headless
+    }
+
+    fn is_all_displays(&self) -> bool {
+        self.home.id == ALL_DISPLAYS
+    }
+
+    fn displays_off(&mut self, screen: Option<(u16, u16, u16)>, wait_video: bool) -> Result<ActiveDisplay> {
+        let _guard = DISPLAY_TOPOLOGY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let spec = match screen {
             Some(s) => super::vdisplay::Spec::new(Some(s), (0, 0), self.want.hz),
             None => self.want,
@@ -475,13 +611,32 @@ impl Privacy for WinPrivacy {
         let (d, virt) = super::display_off::Dark::start(spec)?;
         self.dark = Some(d);
         self.update_hud();
-        self.switch_display(virt, None);
-        Ok(())
+        match self.switch_display(virt, None, wait_video) {
+            Ok(active) => Ok(active),
+            Err(e) => {
+                // Video pipeline switch failed: roll back displays-off immediately.
+                if let Some(dark) = self.dark.take() {
+                    let _ = dark.end(&self.home);
+                }
+                self.update_hud();
+                Err(e)
+            }
+        }
     }
 
-    fn displays_on(&mut self) {
-        if let Some(d) = self.dark.take() {
-            if let Some(back) = d.end(&self.home) {
+    fn displays_on(&mut self, wait_video: bool) -> DisplayRestore {
+        let _guard = DISPLAY_TOPOLOGY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(d) = self.dark.take() else {
+            return if self.headless {
+                DisplayRestore::Headless(to_active_display(&self.active))
+            } else {
+                DisplayRestore::Restored(to_active_display(&self.active))
+            };
+        };
+        let outcome = d.end(&self.home);
+        self.update_hud();
+        match outcome {
+            super::display_off::RestoreOutcome::Restored(back) => {
                 if self.home.id == ALL_DISPLAYS {
                     let all = displays::all();
                     if let Some(layout) = (all.len() > 1).then(|| displays::CompositeLayout::compute(&all)).flatten() {
@@ -496,15 +651,18 @@ impl Privacy for WinPrivacy {
                             adapter: primary.map(|d| d.adapter.clone()).unwrap_or_default(),
                             virt: false,
                         };
-                        self.switch_display(synth, Some(layout));
-                    } else {
-                        self.switch_display(back, None);
+                        let active = self.switch_display(synth, Some(layout), wait_video).unwrap_or_else(|_| to_active_display(&back));
+                        return DisplayRestore::Restored(active);
                     }
-                } else {
-                    self.switch_display(back, None);
                 }
+                let active = self.switch_display(back.clone(), None, wait_video).unwrap_or_else(|_| to_active_display(&back));
+                DisplayRestore::Restored(active)
             }
-            self.update_hud();
+            super::display_off::RestoreOutcome::OriginalMissing(back) => {
+                let active = self.switch_display(back.clone(), None, wait_video).unwrap_or_else(|_| to_active_display(&back));
+                DisplayRestore::OriginalMonitorMissing(active)
+            }
+            super::display_off::RestoreOutcome::Failed(err) => DisplayRestore::Failed(err),
         }
     }
 }
@@ -517,33 +675,38 @@ fn should_show_hud() -> bool {
     }
 }
 
-/// One capture -> encode pipeline at a time. Switching displays replaces the session, and the
-/// new one's video thread waits here until the old one has closed its encoder and released
-/// Desktop Duplication: NVENC crashed when one encoder was torn down while the next was being
-/// created, and two duplications of the same monitor can fail.
-static PIPELINE_BUSY: Mutex<bool> = Mutex::new(false);
+/// One capture -> encode pipeline per display id at a time. Different monitors can stream
+/// concurrently for popout windows while switches on the same monitor wait for the old encoder
+/// and duplication handle to finish closing.
+static PIPELINE_BUSY: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 static PIPELINE_FREE: Condvar = Condvar::new();
 
-struct PipelineGate;
+fn pipeline_busy() -> &'static Mutex<HashSet<u32>> {
+    PIPELINE_BUSY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct PipelineGate {
+    display_id: u32,
+}
 
 impl PipelineGate {
-    /// Waits for the previous pipeline (at most `d`; a wedged one must not block every new
-    /// session). Returns the gate and how long it waited.
-    fn acquire(d: Duration) -> (PipelineGate, Duration) {
+    /// Waits for the previous pipeline on `display_id` (at most `d`; a wedged one must not block
+    /// every new session). Returns the gate and how long it waited.
+    fn acquire(display_id: u32, d: Duration) -> (PipelineGate, Duration) {
         let t0 = Instant::now();
-        let busy = PIPELINE_BUSY.lock().unwrap();
-        let (mut busy, timeout) = PIPELINE_FREE.wait_timeout_while(busy, d, |b| *b).unwrap();
+        let busy = pipeline_busy().lock().unwrap();
+        let (mut busy, timeout) = PIPELINE_FREE.wait_timeout_while(busy, d, |s| s.contains(&display_id)).unwrap();
         if timeout.timed_out() {
-            log("previous video pipeline still closing after 3 s; starting anyway");
+            log(format!("previous video pipeline for display {display_id} still closing after 3 s; starting anyway"));
         }
-        *busy = true;
-        (PipelineGate, t0.elapsed())
+        busy.insert(display_id);
+        (PipelineGate { display_id }, t0.elapsed())
     }
 }
 
 impl Drop for PipelineGate {
     fn drop(&mut self) {
-        *PIPELINE_BUSY.lock().unwrap() = false;
+        pipeline_busy().lock().unwrap().remove(&self.display_id);
         PIPELINE_FREE.notify_all();
     }
 }
@@ -568,7 +731,7 @@ struct VideoCtl {
     rate_changed: AtomicBool,
     resize: Mutex<Option<Resize>>,
     /// 熄屏 moved the session to another monitor: the video thread rebuilds its pipeline on it.
-    switch_to: Mutex<Option<(Display, Option<displays::CompositeLayout>)>>,
+    switch_to: Mutex<Option<DisplaySwitch>>,
     info: Mutex<VideoInfo>,
     enc_stats: Arc<EncStats>,
     /// Pictures offered to the encoder at the stream's frame rate: the ones it took, and the
@@ -664,6 +827,7 @@ type Pipeline = (Capture, Encoder, (u32, u32), (u32, u32), [u128; 2]);
 struct Setup<'a> {
     ctl: &'a VideoCtl,
     spec: &'a VideoSpec,
+    aux: bool,
     next_id: Arc<AtomicU32>,
     out: Output,
 }
@@ -681,6 +845,7 @@ impl Setup<'_> {
         let t0 = Instant::now();
         let mut cap = match composite {
             Some(layout) => Capture::new_composite(layout)?,
+            None if self.aux => Capture::open_isolated(display, false)?,
             None => Capture::new(display)?,
         };
         cap.cursor_in_video = self.spec.cursor_in_video;
@@ -769,12 +934,13 @@ fn video_main(
     ctl: Arc<VideoCtl>,
     display: Display,
     composite: Option<displays::CompositeLayout>,
+    aux: bool,
     spec: VideoSpec,
     frames: FrameOut,
     init: SyncSender<Result<()>>,
 ) {
     // Declared first, so it is released last: after the encoder and the capture below.
-    let (_gate, waited) = PipelineGate::acquire(Duration::from_secs(3));
+    let (_gate, waited) = PipelineGate::acquire(display.id, Duration::from_secs(3));
     let _com = crate::win::ComGuard::init();
     let _mf = match crate::win::MfGuard::startup() {
         Ok(m) => m,
@@ -791,7 +957,7 @@ fn video_main(
     let next_id = Arc::new(AtomicU32::new(1));
     let sender = frames.clone();
     let out: Output = Arc::new(move |e: Encoded| sender.send_frame_ext(e.data, e.key, e.ltr, e.capture_us, now_us(), e.id));
-    let setup = Setup { ctl: &ctl, spec: &spec, next_id: next_id.clone(), out };
+    let setup = Setup { ctl: &ctl, spec: &spec, aux, next_id: next_id.clone(), out };
     let (cap, enc, base, cur, ms) = match setup.open(&display, composite.as_ref(), spec.viewport, None) {
         Ok(x) => x,
         Err(e) => {
@@ -815,7 +981,7 @@ fn video_main(
     let mut current = (display.device.clone(), display.virt);
     loop {
         let c = cap.as_mut().unwrap();
-        let (mut to, mut to_comp) = match video_loop(&ctl, c, &mut enc, &mut cur, &setup, &frames) {
+        let mut sw = match video_loop(&ctl, c, &mut enc, &mut cur, &setup, &frames) {
             Ok(None) => break,
             Ok(Some(x)) => x,
             Err(e) => {
@@ -825,10 +991,17 @@ fn video_main(
             }
         };
         // The same monitor (same GDI name, virtual flag and size): capture picks it up again.
-        if to_comp.is_none() && to.device == current.0 && to.virt == current.1 && (to.width(), to.height()) == c.native {
+        if sw.composite.is_none()
+            && sw.display.device == current.0
+            && sw.display.virt == current.1
+            && (sw.display.width(), sw.display.height()) == c.native
+        {
+            if let Some(done) = sw.done.take() {
+                let _ = done.send(Ok(to_active_display(&sw.display)));
+            }
             continue;
         }
-        current = (to.device.clone(), to.virt);
+        current = (sw.display.device.clone(), sw.display.virt);
         // 熄屏 moved the session to another monitor: close the old pipeline first, then open one
         // for the new monitor, frame ids going on. Right after a display topology change, Desktop
         // Duplication can briefly return E_ACCESSDENIED while DWM finishes switching modes: retry.
@@ -841,23 +1014,28 @@ fn video_main(
         let mut tries = 0u32;
         let switched = loop {
             tries += 1;
-            match setup.open(&to, to_comp.as_ref(), None, rate) {
+            match setup.open(&sw.display, sw.composite.as_ref(), None, rate) {
                 Ok(x) => break Ok(x),
                 Err(e) if !ctl.stopped() && Instant::now() < deadline => {
                     if tries == 1 {
-                        log(format!("video pipeline for {} waiting for display ({e:#})", to.name));
+                        log(format!("video pipeline for {} waiting for display ({e:#})", sw.display.name));
                     }
                     std::thread::sleep(Duration::from_millis(250));
-                    if let Some((newer, newer_comp)) = ctl.switch_to.lock().unwrap().take() {
-                        to = newer;
-                        to_comp = newer_comp;
-                        current = (to.device.clone(), to.virt);
+                    if let Some(newer) = ctl.switch_to.lock().unwrap().take() {
+                        if let Some(old_done) = sw.done.take() {
+                            let _ = old_done.send(Err("切屏请求已被更新的操作覆盖".into()));
+                        }
+                        sw = newer;
+                        current = (sw.display.device.clone(), sw.display.virt);
                     }
                 }
                 Err(e) => break Err(e),
             }
         };
         if ctl.stopped() {
+            if let Some(done) = sw.done.take() {
+                let _ = done.send(Err("会话已停止".into()));
+            }
             break;
         }
         match switched {
@@ -869,23 +1047,72 @@ fn video_main(
                 cap = Some(c);
                 enc = Some(e);
                 cur = s;
-                log(format!("streaming {} now", to.name));
+                log(format!("streaming {} now", sw.display.name));
                 ctl.link.video_switched(info, next_id.load(Relaxed), changed);
+                if let Some(done) = sw.done.take() {
+                    let _ = done.send(Ok(to_active_display(&sw.display)));
+                }
             }
             Err(e) => {
-                log(format!("video pipeline for {} failed: {e:#}", to.name));
+                log(format!("video pipeline for {} failed: {e:#}", sw.display.name));
+                if let Some(done) = sw.done.take() {
+                    let _ = done.send(Err(format!("切换显示器采集失败：{e:#}")));
+                }
                 ctl.link.fail(format!("video pipeline: {e:#}"), reason::for_viewer(&e, "切换显示器时"));
                 break;
             }
         }
     }
-    // A resize waiting for this thread gets its answer now: no pipeline any more.
+    // Any pending resize or display-switch waiter gets its answer now: no pipeline any more.
     drop(ctl.resize.lock().unwrap().take());
+    if let Some(pending_sw) = ctl.switch_to.lock().unwrap().take() {
+        if let Some(done) = pending_sw.done {
+            let _ = done.send(Err("视频采集线程已停止".into()));
+        }
+    }
     let t = Instant::now();
     drop(enc);
     drop(cap);
     if t.elapsed() > Duration::from_millis(100) {
         log(format!("video pipeline closed in {} ms", t.elapsed().as_millis()));
+    }
+}
+
+struct HighResTimer(windows::Win32::Foundation::HANDLE);
+
+impl HighResTimer {
+    fn new() -> Option<Self> {
+        use windows::Win32::System::Threading::{
+            CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+        };
+        let h = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                windows::core::PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok()?;
+        (!h.is_invalid()).then_some(Self(h))
+    }
+
+    fn wait(&self, d: Duration) {
+        use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+        let due_100ns = -((d.as_nanos() / 100).max(1) as i64);
+        unsafe {
+            if SetWaitableTimer(self.0, &due_100ns, 0, None, None, false).is_ok() {
+                WaitForSingleObject(self.0, 20);
+            }
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
     }
 }
 
@@ -897,7 +1124,7 @@ fn video_loop(
     cur: &mut (u32, u32),
     setup: &Setup,
     frames: &FrameOut,
-) -> Result<Option<(Display, Option<displays::CompositeLayout>)>> {
+) -> Result<Option<DisplaySwitch>> {
     let mut pending: Option<(u64, Instant)> = None;
     // The pending picture was due, but the encoder had no room for it.
     let mut pending_blocked = false;
@@ -906,6 +1133,7 @@ fn video_loop(
     let mut cold_snapshot_tried = false;
     let mut refine_armed = false;
     let mut last_motion_submit: Option<Instant> = None;
+    let hi_timer = HighResTimer::new();
     while !ctl.stopped() {
         if let Some(sw) = ctl.switch_to.lock().unwrap().take() {
             return Ok(Some(sw));
@@ -1016,6 +1244,13 @@ fn video_loop(
                 }
                 if rem.is_zero() {
                     0
+                } else if rem < Duration::from_millis(2) {
+                    if let Some(t) = &hi_timer {
+                        t.wait(rem);
+                        0
+                    } else {
+                        rem.as_micros().div_ceil(1000).min(16) as u32
+                    }
                 } else {
                     rem.as_micros().div_ceil(1000).min(16) as u32
                 }

@@ -4,12 +4,14 @@
 //! Desktop Duplication -> D3D11 video processor (NV12) -> hardware MFT encoder -> paced UDP,
 //! with SendInput for keyboard/mouse, WASAPI loopback for sound and clipboard sync.
 
+pub(crate) mod app_handoff;
 mod audio;
 pub(crate) mod benchmark;
 mod capture;
 mod clipboard;
 mod cursor;
 mod desktop;
+pub mod desktop_icons;
 pub(crate) mod display_off;
 mod displays;
 mod encoder;
@@ -137,6 +139,7 @@ pub struct Server {
 struct ActiveBridge {
     key: String,
     relays: Vec<String>,
+    relay_fallback: bool,
     bridge: uulan_p2p::P2pHostBridge,
 }
 
@@ -178,13 +181,22 @@ impl Server {
             self.remove_bridge(&mut active);
             return Ok(());
         }
-        if active.as_ref().is_some_and(|a| a.key == cfg.p2p_secret_key && a.relays == cfg.p2p_relay_urls) {
+        if active.as_ref().is_some_and(|a| {
+            a.key == cfg.p2p_secret_key
+                && a.relays == cfg.p2p_relay_urls
+                && a.relay_fallback == cfg.p2p_relay_fallback
+        }) {
             return Ok(());
         }
         self.remove_bridge(&mut active);
-        let bridge = uulan_p2p::P2pHostBridge::start(
-            self.core.port(), self.core.udp.port, &cfg.p2p_secret_key, &cfg.p2p_relay_urls,
+        let bridge = uulan_p2p::P2pHostBridge::start_with_fallback(
+            self.core.port(),
+            self.core.udp.port,
+            &cfg.p2p_secret_key,
+            &cfg.p2p_relay_urls,
+            cfg.p2p_relay_fallback,
         )?;
+        self.core.set_p2p_hint(bridge.local_hint());
         let peer = self.peer.clone();
         bridge.on_peer_changed(move |route| {
             let mut peer = peer.lock().unwrap();
@@ -192,13 +204,17 @@ impl Server {
             peer.publish();
         });
         *active = Some(ActiveBridge {
-            key: cfg.p2p_secret_key.clone(), relays: cfg.p2p_relay_urls.clone(), bridge,
+            key: cfg.p2p_secret_key.clone(),
+            relays: cfg.p2p_relay_urls.clone(),
+            relay_fallback: cfg.p2p_relay_fallback,
+            bridge,
         });
         Ok(())
     }
 
     fn remove_bridge(&self, active: &mut Option<ActiveBridge>) {
         if active.take().is_some() {
+            self.core.set_p2p_hint(None);
             let mut peer = self.peer.lock().unwrap();
             peer.route = None;
             peer.publish();
@@ -535,6 +551,8 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     }
     // A host that died with the privacy screen up left the pointer hidden for the whole session.
     privacy::show_pointer();
+    // Restore any window left displaced by an abnormally terminated app-handoff session.
+    app_handoff::recover_pending();
     // Staged by a session that did not end cleanly.
     crate::files::clean_stage(&user_stage());
     uulan_host_core::set_log(|line| log(line));

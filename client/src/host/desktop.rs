@@ -85,3 +85,22 @@ pub fn follow_every(every: Duration) -> bool {
 fn thread_name() -> String {
     std::thread::current().name().unwrap_or("thread").to_string()
 }
+
+/// Switches to the current input desktop (when in system mode) and returns true only when the
+/// active desktop is the signed-in user's ordinary `"Default"` desktop (not lock screen / UAC).
+pub fn is_default_user_desktop() -> bool {
+    follow();
+    unsafe {
+        if let Ok(input) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x0001)) {
+            let n = name(input);
+            let _ = CloseDesktop(input);
+            return n.eq_ignore_ascii_case("Default");
+        }
+        if super::system_mode() {
+            return false;
+        }
+        GetThreadDesktop(GetCurrentThreadId())
+            .map(|d| name(d).eq_ignore_ascii_case("Default"))
+            .unwrap_or(false)
+    }
+}
